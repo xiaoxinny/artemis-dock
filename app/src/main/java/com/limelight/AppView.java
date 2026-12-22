@@ -19,6 +19,7 @@ import com.limelight.ui.AdapterFragment;
 import com.limelight.ui.AdapterFragmentCallbacks;
 import com.limelight.utils.CacheHelper;
 import com.limelight.utils.Dialog;
+import com.limelight.utils.DockNotificationPermission;
 import com.limelight.utils.ExternalDisplayControlActivity;
 import com.limelight.utils.ServerHelper;
 import com.limelight.utils.ShortcutHelper;
@@ -422,6 +423,10 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
     protected void onResume() {
         super.onResume();
 
+        DockNotificationPermission.ensureNotificationPermission(this);
+
+        // Keep this activity in the task so the app/session list returns after
+        // the dock session ends; only bring the live controller forward here.
         if (ExternalDisplayControlActivity.returnToActivePresentationController(this)) {
             return;
         }

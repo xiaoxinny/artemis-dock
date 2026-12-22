@@ -25,6 +25,7 @@ import com.limelight.profiles.ProfilesManager;
 import com.limelight.ui.AdapterFragment;
 import com.limelight.ui.AdapterFragmentCallbacks;
 import com.limelight.utils.Dialog;
+import com.limelight.utils.DockNotificationPermission;
 import com.limelight.utils.ExternalDisplayControlActivity;
 import com.limelight.utils.HelpLauncher;
 import com.limelight.utils.ServerHelper;
@@ -393,8 +394,13 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
     protected void onResume() {
         super.onResume();
 
+        // Ask for notification permission on first launch/return so the ongoing
+        // dock notification is visible on Android 13+.
+        DockNotificationPermission.ensureNotificationPermission(this);
+
         // Recents/launcher return lands on the main task instead of the excluded
-        // controller; go straight back to the live dock session if one exists.
+        // controller; bring the live controller forward but keep this activity in
+        // the task so host/session selection returns after the dock session ends.
         if (ExternalDisplayControlActivity.returnToActivePresentationController(this)) {
             return;
         }

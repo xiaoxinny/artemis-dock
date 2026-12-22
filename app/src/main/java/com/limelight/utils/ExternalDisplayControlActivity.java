@@ -188,8 +188,9 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
 
     /**
      * If a dock presentation session is still alive, bring its controller back to the
-     * foreground and finish the activity that was resumed instead (Recents/launcher/
-     * Alt+Tab return path). Returns true when the caller should stop resuming.
+     * foreground while keeping the resumed activity in the task/back stack so the host
+     * and session lists are available again after the session ends. Returns true when
+     * the caller should stop resuming.
      */
     public static boolean returnToActivePresentationController(Activity activity) {
         Game game = Game.instance;
@@ -220,7 +221,6 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         }
         LimeLog.info("Returning to active dock controller from "
                 + activity.getClass().getSimpleName());
-        activity.finish();
         return true;
     }
 
