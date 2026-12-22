@@ -141,6 +141,51 @@ public class ServerHelperStartIntentTest {
         assertNull(gameIntent.getByteArrayExtra(Game.EXTRA_SERVER_CERT));
     }
 
+    @Test
+    public void createStartIntent_dockWrapperRemembersLastTargetAndArmsDisplayGuard() {
+        setFullyExternalEnabled(true);
+        int displayId = ShadowDisplayManager.addDisplay("w1920dp-h1080dp");
+
+        ServerHelper.createStartIntent(parent, app, computer, managerBinder, true);
+
+        ServerHelper.LastDockTarget target = ServerHelper.getLastDockTarget(parent);
+        assertNotNull(target);
+        assertEquals("pc-uuid", target.pcUuid);
+        assertEquals("Test Game", target.appName);
+        assertEquals("game-uuid", target.appUuid);
+        assertEquals(1234, target.appId);
+        assertFalse(target.appHdr);
+
+        NvApp restored = target.toNvApp();
+        assertEquals("Test Game", restored.getAppName());
+        assertEquals("game-uuid", restored.getAppUUID());
+        assertEquals(1234, restored.getAppId());
+        assertFalse(restored.isHdrSupported());
+        assertEquals(displayId, ServerHelper.getDockLaunchGuardDisplayId(parent));
+    }
+
+    @Test
+    public void createStartIntent_plainGameIntentDoesNotArmAutoConnect() {
+        setFullyExternalEnabled(false);
+        ShadowDisplayManager.addDisplay("w1920dp-h1080dp");
+
+        ServerHelper.createStartIntent(parent, app, computer, managerBinder, false);
+
+        assertNull(ServerHelper.getLastDockTarget(parent));
+        assertEquals(Display.INVALID_DISPLAY, ServerHelper.getDockLaunchGuardDisplayId(parent));
+    }
+
+    @Test
+    public void dockLaunchGuardClearsOnlyForMatchingDisplay() {
+        ServerHelper.markDockLaunchGuard(parent, 7);
+
+        ServerHelper.clearDockLaunchGuardForDisplay(parent, 8);
+        assertEquals(7, ServerHelper.getDockLaunchGuardDisplayId(parent));
+
+        ServerHelper.clearDockLaunchGuardForDisplay(parent, 7);
+        assertEquals(Display.INVALID_DISPLAY, ServerHelper.getDockLaunchGuardDisplayId(parent));
+    }
+
     private void setFullyExternalEnabled(boolean enabled) {
         PreferenceManager.getDefaultSharedPreferences(parent)
                 .edit()

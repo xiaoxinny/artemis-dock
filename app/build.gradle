@@ -1,5 +1,17 @@
 apply plugin: 'com.android.application'
 
+// Release signing credentials live outside the repository. Set ARTEMIS_DOCK_KEYSTORE_PROPERTIES
+// to a properties file path or provide an untracked keystore.properties in the project root.
+def releaseKeystorePropertiesFile = System.getenv("ARTEMIS_DOCK_KEYSTORE_PROPERTIES")?.trim() ?
+        file(System.getenv("ARTEMIS_DOCK_KEYSTORE_PROPERTIES").trim()) :
+        rootProject.file("keystore.properties")
+def releaseKeystoreProperties = new Properties()
+def hasReleaseSigning = false
+if (releaseKeystorePropertiesFile.exists()) {
+    releaseKeystorePropertiesFile.withInputStream { releaseKeystoreProperties.load(it) }
+    hasReleaseSigning = releaseKeystoreProperties["storeFile"] != null
+}
+
 android {
     ndkVersion "27.0.12077973"
 
@@ -56,26 +68,8 @@ android {
                     "obtainium_app_url",
                     "https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.limelight.noir%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FClassicOldSong%2Fmoonlight-android%22%2C%22author%22%3A%22ClassicOldSong%22%2C%22name%22%3A%22Artemis%22%2C%22additionalSettings%22%3A%22%7B%5C%22apkFilterRegEx%5C%22%3A%5C%22nonRoot%5C%22%2C%5C%22matchGroutToUse%5C%22%3A%5C%22%241%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v(.%2B)%5C%22%7D%22%7D"
 
-            applicationId "com.limelight"
+            applicationId "com.xiaoxin.artemisdock"
             dimension "root"
-            buildConfigField "boolean", "ROOT_BUILD", "false"
-        }
-
-        externalDisplayStandard {
-            externalNativeBuild {
-                ndkBuild {
-                    arguments "PRODUCT_FLAVOR=nonRoot"
-                }
-            }
-
-            resValue "string",
-                    "obtainium_app_url",
-                    "https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.bgking.artemis.externaldisplay.standard%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FClassicOldSong%2Fmoonlight-android%22%2C%22author%22%3A%22BgKing%22%2C%22name%22%3A%22Artemis%20External%20Standard%22%2C%22additionalSettings%22%3A%22%7B%5C%22apkFilterRegEx%5C%22%3A%5C%22externalDisplayStandard%5C%22%2C%5C%22matchGroutToUse%5C%22%3A%5C%22%241%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v(.%2B)%5C%22%7D%22%7D"
-
-            applicationId "com.bgking.artemis.externaldisplay.standard"
-            dimension "root"
-            versionCode 59
-            versionName "20.2.6-bgking-standard.2"
             buildConfigField "boolean", "ROOT_BUILD", "false"
         }
     }
@@ -105,6 +99,17 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile file(releaseKeystoreProperties["storeFile"])
+                storePassword releaseKeystoreProperties["storePassword"]
+                keyAlias releaseKeystoreProperties["keyAlias"]
+                keyPassword releaseKeystoreProperties["keyPassword"]
+            }
+        }
+    }
+
     packaging {
         resources {
             pickFirsts.add('META-INF/versions/9/OSGI-INF/MANIFEST.MF')
@@ -113,23 +118,13 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix ".noirdebug"
-            resValue "string", "app_label", "Diana"
-            resValue "string", "app_label_root", "Diana (Root)"
-            resValue "string", "app_label_game", "Diana (Game)"
+            applicationIdSuffix ".debug"
+            resValue "string", "app_label", "Artemis Dock (Debug)"
+            resValue "string", "app_label_root", "Artemis Dock Debug (Root)"
+            resValue "string", "app_label_game", "Artemis Dock Debug (Game)"
 
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
-        }
-        adbTest {
-            initWith debug
-            applicationIdSuffix ""
-            signingConfig signingConfigs.debug
-            debuggable true
-            resValue "string", "app_label", "Artemis External Standard"
-            resValue "string", "app_label_root", "Artemis External Standard (Root)"
-            resValue "string", "app_label_game", "Artemis External Standard (Game)"
-            matchingFallbacks = ['debug']
         }
         release {
             // To whomever is releasing/using an APK in release mode with
@@ -162,11 +157,13 @@ android {
             // is to please change the applicationId before you publish.
             //
             // TL;DR: Leave the following line alone!
-            applicationIdSuffix ".noir"
-            resValue "string", "app_label", "Artemis"
-            resValue "string", "app_label_root", "Artemis (Root)"
-            resValue "string", "app_label_game", "Artemis (Game)"
+            resValue "string", "app_label", "Artemis Dock"
+            resValue "string", "app_label_root", "Artemis Dock (Root)"
+            resValue "string", "app_label_game", "Artemis Dock (Game)"
 
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }

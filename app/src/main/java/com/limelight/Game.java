@@ -42,6 +42,7 @@ import com.limelight.ui.ExternalControllerView;
 import com.limelight.ui.GameGestures;
 import com.limelight.ui.StreamContainer;
 import com.limelight.utils.Dialog;
+import com.limelight.utils.DockTaskHelper;
 import com.limelight.utils.ExternalDisplayControlActivity;
 import com.limelight.utils.MouseModeOption;
 import com.limelight.utils.PanZoomHandler;
@@ -54,6 +55,7 @@ import com.limelight.utils.UiHelper;
 
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.PictureInPictureParams;
 import android.app.Service;
@@ -68,6 +70,8 @@ import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Outline;
 import android.graphics.Point;
 import android.graphics.Rect;
@@ -77,6 +81,7 @@ import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.PowerManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -259,6 +264,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     private WifiManager.WifiLock highPerfWifiLock;
     private WifiManager.WifiLock lowLatencyWifiLock;
+    private PowerManager.WakeLock presentationWakeLock;
 
     private boolean connectedToUsbDriverService = false;
     private ServiceConnection usbDriverServiceConnection = new ServiceConnection() {
@@ -486,6 +492,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
         View renderRoot = getWindow().getDecorView().findViewById(android.R.id.content);
 
+        if (inPresentationMode) {
+            configurePresentationPhoneStatus(renderRoot);
+        }
+
         boolean shouldInvertDecoderResolution = false;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
@@ -508,7 +518,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             displayHeight = currentMode.getPhysicalHeight();
             prefConfig.width = displayWidth;
             prefConfig.height = displayHeight;
-            prefConfig.fps = currentMode.getRefreshRate();
+            // Keep the user's streaming FPS. Using the external display's current refresh
+            // rate here made Moonlight request monitor-rate streams (e.g. 240Hz) and
+            // produced invalid maxFPS values when the mode rate was a non-integer float.
             prefConfig.videoScaleMode = PreferenceConfiguration.ScaleMode.STRETCH;
             prefConfig.enableFloatingButton = false;
             prefConfig.showOverlayZoomToggleButton = false;
@@ -871,6 +883,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             chosenFrameRate *= prefConfig.framePacingWarpFactor;
         }
 
+        LimeLog.info("Stream bitrate=" + prefConfig.bitrate + " kbps fullExDisplay=" + prefConfig.enableFullExDisplay);
+
         StreamConfiguration config = new StreamConfiguration.Builder()
                 .setResolution(
                         displayWidth,
@@ -1110,6 +1124,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             @Override
             public void onDisplayRemoved(int displayId) {
                 if (displayId == externalDisplayId || getSecondaryDisplay(getBaseContext()) == null) {
+                    ServerHelper.clearDockLaunchGuard(getBaseContext());
                     if (inPresentationMode) {
                         endExternalPresentationSession(
                                 ExternalDisplayControlActivity.PresentationEndReason.DISPLAY_REMOVED,
@@ -1536,8 +1551,12 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         this.modifierFlags = 0;
 
         // With Android native pointer capture, capture is lost when focus is lost,
-        // so it must be requested again when focus is regained.
-        inputCaptureProvider.onWindowFocusChanged(hasFocus);
+        // so it must be requested again when focus is regained. In Presentation mode
+        // the ExternalDisplayControlActivity drives capture focus; this Activity's
+        // own focus loss must not cancel the controller's recapture callback.
+        if (!inPresentationMode) {
+            inputCaptureProvider.onWindowFocusChanged(hasFocus);
+        }
     }
 
     private boolean isRefreshRateEqualMatch(float refreshRate) {
@@ -1582,6 +1601,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     public boolean isInPresentationMode() {
         return inPresentationMode;
+    }
+
+    public String getPcName() {
+        return pcName;
     }
 
     public boolean isInputGrabbed() {
@@ -2039,6 +2062,11 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     protected void onDestroy() {
         super.onDestroy();
 
+        LimeLog.info("Game stream host onDestroy finishing=" + isFinishing()
+                + " destroyed=" + isDestroyed()
+                + " presentation=" + inPresentationMode
+                + " sessionEnding=" + presentationSessionEnding);
+        releasePresentationWakeLock("onDestroy");
         instance = null;
         timerHandler.removeCallbacksAndMessages(null);
         unregisterExternalDisplayRemovalListener();
@@ -2097,6 +2125,93 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
         if (streamContainer != null) {
             streamContainer.onDestroy();
+        }
+    }
+
+    private void configurePresentationPhoneStatus(View renderRoot) {
+        acquirePresentationWakeLock();
+
+        View status = renderRoot.findViewById(R.id.presentationPhoneStatus);
+        if (status != null) {
+            status.setVisibility(View.VISIBLE);
+        }
+
+        TextView message = renderRoot.findViewById(R.id.presentationPhoneStatusMessage);
+        if (message != null) {
+            String host = getIntent().getStringExtra(EXTRA_PC_NAME);
+            if (host == null || host.trim().isEmpty()) {
+                host = getString(R.string.dock_status_default_host);
+            }
+            message.setText(getString(R.string.dock_phone_status_message, host));
+        }
+
+        DockTaskHelper.excludeOwnTaskFromRecents(this);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(false);
+        }
+
+        String label = getString(R.string.dock_notification_title);
+        int color = 0xFF0B1A2E;
+        Bitmap icon = BitmapFactory.decodeResource(getResources(), R.mipmap.ic_launcher_foreground);
+        if (icon != null) {
+            setTaskDescription(new ActivityManager.TaskDescription(label, icon, color));
+        } else {
+            setTaskDescription(new ActivityManager.TaskDescription(label, color));
+        }
+    }
+
+    private void acquirePresentationWakeLock() {
+        if (!inPresentationMode || presentationWakeLock != null) {
+            return;
+        }
+        PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        if (powerManager == null) {
+            return;
+        }
+        try {
+            PowerManager.WakeLock lock = powerManager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK, "ArtemisDock:Stream");
+            lock.setReferenceCounted(false);
+            lock.acquire();
+            presentationWakeLock = lock;
+            LimeLog.info("Presentation partial wake lock acquired");
+        } catch (RuntimeException e) {
+            LimeLog.warning("Unable to acquire presentation wake lock: " + e);
+        }
+    }
+
+    private void releasePresentationWakeLock(String reason) {
+        PowerManager.WakeLock lock = presentationWakeLock;
+        if (lock == null) {
+            return;
+        }
+        presentationWakeLock = null;
+        try {
+            if (lock.isHeld()) {
+                lock.release();
+            }
+        } catch (RuntimeException e) {
+            LimeLog.warning("Unable to release presentation wake lock: " + e);
+        }
+        LimeLog.info("Presentation partial wake lock released reason=" + reason);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+
+        if (inPresentationMode) {
+            DockTaskHelper.excludeOwnTaskFromRecents(this);
+        }
+
+        // In Presentation mode this Activity is a headless stream host on the phone
+        // display (video is on the external monitor via StreamPresentationService).
+        // If the phone returns to this Activity (launcher/Recents/Alt+Tab selecting the
+        // main task), immediately bring the live dock controller back instead of
+        // leaving the user on a blank Game window.
+        if (inPresentationMode && !isFinishing() && !isDestroyed()
+                && !presentationSessionEnding) {
+            ExternalDisplayControlActivity.reclaimControllerFromGame(this);
         }
     }
 
@@ -2304,12 +2419,26 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
 
         grabbedInput = grab;
+
+        if (inPresentationMode) {
+            ExternalDisplayControlActivity.onGameInputGrabChanged(grabbedInput);
+        }
     }
 
     private final Runnable toggleGrab = new Runnable() {
         @Override
         public void run() {
             setInputGrabState(!grabbedInput);
+        }
+    };
+
+    private final Runnable sendRemoteAltTab = new Runnable() {
+        @Override
+        public void run() {
+            if (conn != null) {
+                LimeLog.info("Sending remote Alt+Tab from dock hotkey");
+                sendKeys(new short[]{KeyboardTranslator.VK_LMENU, KeyboardTranslator.VK_TAB});
+            }
         }
     };
 
@@ -2390,6 +2519,15 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                         }
                         break;
 
+                    // Send remote Alt+Tab (Android intercepts plain Alt+Tab)
+                    case KeyEvent.KEYCODE_T: {
+                        Handler handler = getWindow().getDecorView().getHandler();
+                        if (handler != null) {
+                            handler.postDelayed(sendRemoteAltTab, 250);
+                        }
+                        break;
+                    }
+
                     default:
                         break;
                 }
@@ -2407,6 +2545,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 case KeyEvent.KEYCODE_Z:
                 case KeyEvent.KEYCODE_Q:
                 case KeyEvent.KEYCODE_C:
+                case KeyEvent.KEYCODE_T:
                     // Remember that a special key combo was activated, so we can consume all key
                     // events until the modifiers come up
                     specialKeyCode = androidKeyCode;
@@ -3983,6 +4122,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     }
 
     private void stopConnection() {
+        releasePresentationWakeLock("stopConnection");
         if (connecting || connected) {
             connecting = connected = false;
             updatePipAutoEnter();
@@ -4887,7 +5027,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     @Override
     public boolean handleCommitText(CharSequence text) {
-        if (!prefConfig.enableCommitText || conn == null) {
+        if (!prefConfig.enableCommitText || conn == null || !grabbedInput) {
             return false;
         }
         enqueueCommitText(text.toString());
@@ -4896,7 +5036,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     @Override
     public boolean handleDeleteSurroundingText(int beforeLength, int afterLength) {
-        if (!prefConfig.enableCommitText || conn == null) {
+        if (!prefConfig.enableCommitText || conn == null || !grabbedInput) {
             return false;
         }
         // Send backspace events for deleted preceding characters

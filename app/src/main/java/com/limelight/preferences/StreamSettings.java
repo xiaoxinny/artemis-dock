@@ -309,9 +309,13 @@ public class StreamSettings extends AppCompatActivity {
                 fps = prefs.getString(PreferenceConfiguration.FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS);
             }
 
+            int defaultBitrate = PreferenceConfiguration.getDefaultBitrate(res, fps);
+            if (prefs.getBoolean(PreferenceConfiguration.FULL_EXTERNAL_DISPLAY_PREF_STRING, true)) {
+                defaultBitrate = PreferenceConfiguration.FULL_EXTERNAL_DEFAULT_BITRATE_KBPS;
+            }
+
             prefs.edit()
-                    .putInt(PreferenceConfiguration.BITRATE_PREF_STRING,
-                            PreferenceConfiguration.getDefaultBitrate(res, fps))
+                    .putInt(PreferenceConfiguration.BITRATE_PREF_STRING, defaultBitrate)
                     .apply();
         }
 

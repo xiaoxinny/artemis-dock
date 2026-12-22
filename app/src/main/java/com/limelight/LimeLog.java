@@ -3,9 +3,11 @@ package com.limelight;
 import java.io.IOException;
 import java.util.logging.FileHandler;
 import java.util.logging.Logger;
+import java.util.logging.SimpleFormatter;
 
 public class LimeLog {
     private static final Logger LOGGER = Logger.getLogger(LimeLog.class.getName());
+    private static FileHandler fileHandler;
 
     public static void info(String msg) {
         LOGGER.info(msg);
@@ -19,7 +21,13 @@ public class LimeLog {
         LOGGER.severe(msg);
     }
     
-    public static void setFileHandler(String fileName) throws IOException {
-        LOGGER.addHandler(new FileHandler(fileName));
+    public static synchronized void setFileHandler(String fileName) throws IOException {
+        if (fileHandler != null) {
+            return;
+        }
+        FileHandler handler = new FileHandler(fileName, true);
+        handler.setFormatter(new SimpleFormatter());
+        LOGGER.addHandler(handler);
+        fileHandler = handler;
     }
 }

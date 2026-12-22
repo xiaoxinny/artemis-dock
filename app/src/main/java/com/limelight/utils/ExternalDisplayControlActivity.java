@@ -4,20 +4,28 @@ import static com.limelight.StartExternalDisplayControlReceiver.requestFocusToGa
 import static com.limelight.StartExternalDisplayControlReceiver.requestFocusToExternalDisplayControl;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.ActivityOptions;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.hardware.display.DisplayManager;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -25,12 +33,13 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
-import android.widget.ImageButton;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.content.res.AppCompatResources;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -75,18 +84,30 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     private PreferenceConfiguration prefConfig;
 
     private ExternalControllerView rootLayout;
-    private ImageButton zoomButton;
     private KeyBoardLayoutController keyBoardLayoutController;
+    private TextView statusTitleView;
+    private TextView statusSubtitleView;
+    private GradientDrawable statusDotDrawable;
+    private TextView softKeyboardButton;
+    private TextView fullKeyboardButton;
+    private AlertDialog exitDialog;
+
+    private static final int STATUS_COLOR_CONNECTING = 0xFFF5B942;
+    private static final int STATUS_COLOR_ACTIVE = 0xFF3DDC97;
+    private static final int STATUS_COLOR_ENDING = 0xFFE5484D;
+    private static final int STATUS_COLOR_IDLE = 0xFF8A97A8;
 
     private boolean isKeyboardVisible = false;
+    private boolean isImeVisible = false;
+    private boolean isFullKeyboardVisible = false;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private int failCount = 0;
     private boolean pendingGameLaunch;
-    private boolean userLeaving;
     private boolean finishingFromGame;
     private PresentationState presentationState = PresentationState.IDLE;
     private Runnable dimScreenRunnable;
+    private boolean controllerWindowFocused;
     private float originalBrightness = -1f; // -1 = use system default
     private static final int INACTIVITY_TIMEOUT_MS = 10_000;
 
@@ -117,18 +138,35 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         return controllerAvailable && isPresentationStateAlive(state);
     }
 
-    public static boolean shouldEndPresentationOnControllerStop(PresentationState state,
-                                                                 boolean userLeaving,
-                                                                 boolean changingConfigurations) {
-        return state == PresentationState.CONTROLLER_ACTIVE
-                && userLeaving
-                && !changingConfigurations;
+    public static boolean shouldKeepPresentationOnControllerStop(PresentationState state) {
+        return isPresentationStateAlive(state);
+    }
+
+    public static boolean shouldShowExitConfirmation(PresentationState state) {
+        return isPresentationStateAlive(state);
+    }
+
+    public static boolean isRemoteInputActive(boolean inputGrabbed, boolean windowFocused) {
+        return inputGrabbed && windowFocused;
     }
 
     public static boolean shouldEndPresentationOnControllerDestroy(PresentationState state,
                                                                     boolean changingConfigurations,
                                                                     boolean finishingFromGame) {
         return isPresentationStateAlive(state)
+                && !changingConfigurations
+                && !finishingFromGame;
+    }
+
+    public static boolean shouldEndPresentationOnControllerTeardown(PresentationState state,
+                                                                    boolean changingConfigurations,
+                                                                    boolean finishingFromGame,
+                                                                    boolean controllerFinishing) {
+        // A backgrounded Activity can be destroyed by the OS without finish() being
+        // called. In that case the external Presentation/FGS must keep streaming so
+        // the notification (or returning to Artemis) can recreate the controller.
+        return controllerFinishing
+                && isPresentationStateAlive(state)
                 && !changingConfigurations
                 && !finishingFromGame;
     }
@@ -146,6 +184,99 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
 
     public static boolean requestPresentationControllerTakeover(Game game) {
         return instance != null && instance.requestControllerTakeover(game);
+    }
+
+    /**
+     * If a dock presentation session is still alive, bring its controller back to the
+     * foreground and finish the activity that was resumed instead (Recents/launcher/
+     * Alt+Tab return path). Returns true when the caller should stop resuming.
+     */
+    public static boolean returnToActivePresentationController(Activity activity) {
+        Game game = Game.instance;
+        if (activity == null || game == null || game.isFinishing() || game.isDestroyed()
+                || !game.isInPresentationMode()) {
+            return false;
+        }
+        boolean controllerExists = instance != null
+                && !instance.isFinishing() && !instance.isDestroyed();
+        if (controllerExists) {
+            if (!requestPresentationControllerTakeover(game)) {
+                return false;
+            }
+        } else if (shouldLaunchControllerFromGame(
+                game.isInPresentationMode(),
+                game.isFinishing() || game.isDestroyed(),
+                false,
+                PresentationState.IDLE)) {
+            if (!requestFocusToExternalDisplayControl(game)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        Display secondary = ServerHelper.getSecondaryDisplay(activity);
+        if (secondary != null) {
+            ServerHelper.markDockLaunchGuard(activity, secondary.getDisplayId());
+        }
+        LimeLog.info("Returning to active dock controller from "
+                + activity.getClass().getSimpleName());
+        activity.finish();
+        return true;
+    }
+
+    /**
+     * Called from Game.onResume() in Presentation mode. When the Game Activity is
+     * resumed while the dock controller is already active in the background, bring
+     * the controller back to the foreground instead of showing the blank Game host.
+     */
+    public static boolean reclaimControllerFromGame(Game game) {
+        if (game == null || !game.isInPresentationMode()
+                || game.isFinishing() || game.isDestroyed()) {
+            return false;
+        }
+        boolean controllerExists = instance != null
+                && !instance.isFinishing() && !instance.isDestroyed();
+        PresentationState state = controllerExists
+                ? instance.presentationState : PresentationState.IDLE;
+        if (!shouldLaunchControllerFromGame(
+                game.isInPresentationMode(),
+                game.isFinishing() || game.isDestroyed(),
+                controllerExists,
+                state)) {
+            return false;
+        }
+        boolean requested = requestFocusToExternalDisplayControl(game);
+        if (requested) {
+            LimeLog.info(controllerExists
+                    ? "Returning to active dock controller from Game"
+                    : "Recreating dock controller from Game resume");
+        }
+        return requested;
+    }
+
+    public static boolean shouldReturnGameToActiveController(boolean inPresentationMode,
+                                                      boolean gameFinishingOrDestroyed,
+                                                      boolean controllerExists,
+                                                      PresentationState state) {
+        return inPresentationMode
+                && !gameFinishingOrDestroyed
+                && controllerExists
+                && state == PresentationState.CONTROLLER_ACTIVE;
+    }
+
+    public static boolean shouldLaunchControllerFromGame(boolean inPresentationMode,
+                                                         boolean gameFinishingOrDestroyed,
+                                                         boolean controllerExists,
+                                                         PresentationState state) {
+        return inPresentationMode
+                && !gameFinishingOrDestroyed
+                && (!controllerExists || state == PresentationState.CONTROLLER_ACTIVE);
+    }
+
+    public static void onGameInputGrabChanged(boolean grabbed) {
+        if (instance != null) {
+            instance.runOnUiThread(instance::updateDockChrome);
+        }
     }
 
     public static void finishForPresentationEnd(PresentationEndReason reason) {
@@ -224,6 +355,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         super.onCreate(savedInstanceState);
 
         instance = this;
+        DockTaskHelper.excludeOwnTaskFromRecents(this);
         prefConfig = PreferenceConfiguration.readPreferences(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -259,7 +391,6 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         }
 
         pendingGameLaunch = true;
-        userLeaving = false;
         finishingFromGame = false;
         presentationState = PresentationState.LAUNCHING_GAME;
         int requestedDisplayId = gameIntent.getIntExtra(Game.EXTRA_DISPLAY_ID, Display.INVALID_DISPLAY);
@@ -440,8 +571,10 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
             androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(getWindow().getDecorView(), (v, insets) -> {
-                boolean imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime());
-                updateKeyboardVisibility(imeVisible || (keyBoardLayoutController != null && keyBoardLayoutController.isKeyboardVisible()));
+                isImeVisible = insets.isVisible(WindowInsetsCompat.Type.ime());
+                isFullKeyboardVisible = keyBoardLayoutController != null
+                        && keyBoardLayoutController.isKeyboardVisible();
+                updateKeyboardVisibility(isImeVisible || isFullKeyboardVisible);
                 return androidx.core.view.ViewCompat.onApplyWindowInsets(v, insets);
             });
         }
@@ -465,8 +598,14 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     @Override
     protected void onResume() {
         super.onResume();
-        userLeaving = false;
+        DockTaskHelper.excludeOwnTaskFromRecents(this);
+        restoreBrightnessIfNeeded();
         activatePresentationControllerIfReady();
+        updateDockChrome();
+        if (hasWindowFocus()) {
+            controllerWindowFocused = true;
+            resetInactivityTimer();
+        }
         if (!pendingGameLaunch && !isGameInstanceAvailable() && gameMenu != null) {
             finish();
         }
@@ -475,6 +614,11 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     @Override
     protected void onPause() {
         super.onPause();
+        controllerWindowFocused = false;
+        if (dimScreenRunnable != null) {
+            handler.removeCallbacks(dimScreenRunnable);
+        }
+        restoreBrightnessIfNeeded();
         if (!pendingGameLaunch && !isGameInstanceAvailable()) {
             finish();
         }
@@ -483,21 +627,27 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     @Override
     protected void onStop() {
         super.onStop();
-        if (shouldEndPresentationOnControllerStop(
-                presentationState,
-                userLeaving,
-                isChangingConfigurations())) {
-            requestPresentationEnd(PresentationEndReason.USER_LEFT);
+        if (shouldKeepPresentationOnControllerStop(presentationState)) {
+            LimeLog.info("Presentation controller stopped; keeping presentation alive");
         }
     }
 
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
-        if (shouldEndPresentationOnControllerDestroy(
+        if (exitDialog != null && exitDialog.isShowing()) {
+            exitDialog.dismiss();
+        }
+        boolean controllerFinishing = isFinishing();
+        LimeLog.info("Presentation controller onDestroy state=" + presentationState
+                + " finishing=" + controllerFinishing
+                + " changingConfigurations=" + isChangingConfigurations()
+                + " finishingFromGame=" + finishingFromGame);
+        if (shouldEndPresentationOnControllerTeardown(
                 presentationState,
                 isChangingConfigurations(),
-                finishingFromGame)) {
+                finishingFromGame,
+                controllerFinishing)) {
             requestPresentationEnd(PresentationEndReason.CONTROLLER_DESTROYED);
         }
         if (instance == this) {
@@ -507,17 +657,9 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     }
 
     @Override
-    protected void onUserLeaveHint() {
-        super.onUserLeaveHint();
-        if (presentationState == PresentationState.CONTROLLER_ACTIVE) {
-            userLeaving = true;
-            LimeLog.info("Presentation controller user leave requested");
-        }
-    }
-
-    @Override
     public void onKeyboardControllerVisibilityChange(boolean visible) {
-        updateKeyboardVisibility(visible);
+        isFullKeyboardVisible = visible;
+        updateKeyboardVisibility(isImeVisible || visible);
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -526,8 +668,12 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         WindowManager.LayoutParams layout = getWindow().getAttributes();
         originalBrightness = layout.screenBrightness;
 
-        // Runnable to dim screen
+        // Runnable to dim screen (only while the controller is actually focused)
         dimScreenRunnable = () -> {
+            if (!shouldScheduleInactivityDim(controllerWindowFocused, isKeyboardVisible)
+                    || isFinishing()) {
+                return;
+            }
             WindowManager.LayoutParams l = getWindow().getAttributes();
             l.screenBrightness = 0.0f;
             getWindow().setAttributes(l);
@@ -542,7 +688,9 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
             isKeyboardVisible = visible;
             if (isKeyboardVisible) {
                 // Keyboard is visible, so prevent screen dimming
-                handler.removeCallbacks(dimScreenRunnable);
+                if (dimScreenRunnable != null) {
+                    handler.removeCallbacks(dimScreenRunnable);
+                }
                 // and restore brightness
                 restoreBrightnessIfNeeded();
             } else {
@@ -550,6 +698,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
                 resetInactivityTimer();
             }
         }
+        updateDockChrome();
     }
 
     private void restoreBrightnessIfNeeded() {
@@ -567,15 +716,32 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     }
 
     private void resetInactivityTimer() {
+        if (dimScreenRunnable == null) {
+            return;
+        }
         handler.removeCallbacks(dimScreenRunnable);
-        if (!isKeyboardVisible) {
+        if (shouldScheduleInactivityDim(controllerWindowFocused, isKeyboardVisible)) {
             handler.postDelayed(dimScreenRunnable, INACTIVITY_TIMEOUT_MS);
         }
+    }
+
+    public static boolean shouldScheduleInactivityDim(boolean windowFocused, boolean keyboardVisible) {
+        return windowFocused && !keyboardVisible;
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        controllerWindowFocused = hasFocus;
+        if (hasFocus) {
+            restoreBrightnessIfNeeded();
+            resetInactivityTimer();
+        } else {
+            if (dimScreenRunnable != null) {
+                handler.removeCallbacks(dimScreenRunnable);
+            }
+            restoreBrightnessIfNeeded();
+        }
         Game game = Game.instance;
         if (game != null) {
             if (game.isInPresentationMode()) {
@@ -586,6 +752,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
                     game.onPresentationControllerWindowFocusChanged(false);
                     game.setMetaKeyCaptureState(getComponentName(), false);
                 }
+                updateDockChrome();
             } else {
                 game.handleFocusChange(hasFocus);
             }
@@ -756,64 +923,279 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
 
         rootLayout.setInputCallbacks(Game.instance);
         rootLayout.setUserActivityCallback(this::handleUserActivity);
-        rootLayout.setCommitTextEnabled(prefConfig.enableCommitText);
+        // Dock mode always exposes an InputConnection so Android's IME can serve this view.
+        rootLayout.setCommitTextEnabled(true);
 
         setContentView(rootLayout);
+        buildDockChrome();
         rootLayout.requestFocus();
         activatePresentationControllerIfReady();
+        updateDockChrome();
+    }
 
-        // Top-left buttons
-        LinearLayout topLeftButtons = createButtonContainer(Gravity.TOP | Gravity.START);
-        topLeftButtons.setFocusable(false);
-//        topLeftButtons.addView(createImageButton(R.drawable.ic_focus_secondary, v -> requestFocusToGameActivity(false)));
-        zoomButton = createImageButton(R.drawable.ic_zoom_toggle, v -> toggleZoomMode(true));
-        if (Game.instance != null && Game.instance.isZoomModeEnabled()) {
-            zoomButton.setAlpha(1.0f);
-        } else {
-            zoomButton.setAlpha(0.5f);
+    private void buildDockChrome() {
+        // Floating top bar: session status on the left, labelled actions on the right.
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackgroundResource(R.drawable.bg_dock_bar);
+        topBar.setPadding(dpToPx(12), dpToPx(8), dpToPx(10), dpToPx(8));
+        topBar.setElevation(dpToPx(4));
+        topBar.setFocusable(false);
+        FrameLayout.LayoutParams barParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        barParams.setMargins(dpToPx(10), dpToPx(10), dpToPx(10), 0);
+        rootLayout.addView(topBar, barParams);
+
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams statusRowParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        statusRowParams.setMarginEnd(dpToPx(8));
+        topBar.addView(statusRow, statusRowParams);
+
+        View statusDot = new View(this);
+        statusDotDrawable = new GradientDrawable();
+        statusDotDrawable.setShape(GradientDrawable.OVAL);
+        statusDotDrawable.setColor(STATUS_COLOR_IDLE);
+        statusDot.setBackground(statusDotDrawable);
+        LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dpToPx(10), dpToPx(10));
+        dotParams.setMarginEnd(dpToPx(8));
+        statusRow.addView(statusDot, dotParams);
+
+        LinearLayout statusTexts = new LinearLayout(this);
+        statusTexts.setOrientation(LinearLayout.VERTICAL);
+        statusTitleView = new TextView(this);
+        statusTitleView.setTextColor(Color.parseColor("#F4F7FB"));
+        statusTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        statusTitleView.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        statusTitleView.setSingleLine(true);
+        statusTitleView.setEllipsize(TextUtils.TruncateAt.END);
+        statusTitleView.setIncludeFontPadding(false);
+        statusTexts.addView(statusTitleView);
+
+        statusSubtitleView = new TextView(this);
+        statusSubtitleView.setTextColor(Color.parseColor("#9FB0C3"));
+        statusSubtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        statusSubtitleView.setSingleLine(true);
+        statusSubtitleView.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams subtitleParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subtitleParams.topMargin = dpToPx(2);
+        statusTexts.addView(statusSubtitleView, subtitleParams);
+        statusRow.addView(statusTexts, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        actions.setFocusable(false);
+        topBar.addView(actions, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        softKeyboardButton = createDockButton(
+                R.drawable.ic_android_keyboard, R.string.dock_action_keys, false,
+                v -> _toggleKeyboard());
+        fullKeyboardButton = createDockButton(
+                R.drawable.ic_fullscreen_keyboard, R.string.dock_action_full_keys, false,
+                v -> _toggleFullKeyboard());
+        TextView menuButton = createDockButton(
+                R.drawable.ic_menu_external, R.string.dock_action_menu, false,
+                v -> showGameMenu());
+        TextView exitButton = createDockButton(
+                R.drawable.ic_close_external, R.string.dock_action_exit, true,
+                v -> handleExitPressed());
+
+        TextView[] actionButtons = {softKeyboardButton, fullKeyboardButton, menuButton, exitButton};
+        for (int i = 0; i < actionButtons.length; i++) {
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dpToPx(54));
+            if (i > 0) {
+                params.setMarginStart(dpToPx(6));
+            }
+            actions.addView(actionButtons[i], params);
         }
-        topLeftButtons.addView(zoomButton);
-        rootLayout.addView(topLeftButtons);
+    }
 
-        // Top-center buttons
-//        LinearLayout topCenterButtons = createButtonContainer(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-//        topCenterButtons.setFocusable(false);
-//        rootLayout.addView(topCenterButtons);
+    private TextView createDockButton(int iconResId, int labelResId, boolean exitStyle,
+                                      View.OnClickListener clickListener) {
+        TextView button = new TextView(this);
+        button.setText(labelResId);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        button.setTextColor(Color.parseColor(exitStyle ? "#FFD5D5" : "#EEF3F9"));
+        button.setGravity(Gravity.CENTER);
+        button.setSingleLine(true);
+        button.setIncludeFontPadding(false);
+        button.setPadding(dpToPx(6), dpToPx(4), dpToPx(6), dpToPx(4));
+        button.setMinWidth(dpToPx(54));
+        button.setMinHeight(dpToPx(52));
+        Drawable icon = AppCompatResources.getDrawable(this, iconResId);
+        if (icon != null) {
+            icon = icon.mutate();
+            icon.setTint(Color.parseColor(exitStyle ? "#FCA5A5" : "#E8F0FA"));
+            button.setCompoundDrawablesWithIntrinsicBounds(null, icon, null, null);
+            button.setCompoundDrawablePadding(dpToPx(2));
+        }
+        button.setBackgroundResource(exitStyle
+                ? R.drawable.bg_dock_button_exit : R.drawable.bg_dock_button);
+        button.setClickable(true);
+        button.setFocusable(false);
+        button.setFocusableInTouchMode(false);
+        button.setContentDescription(getString(labelResId));
+        button.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            handleUserActivity();
+            clickListener.onClick(v);
+        });
+        return button;
+    }
 
-        // Top-right buttons
-        LinearLayout topRightButtons = createButtonContainer(Gravity.TOP | Gravity.END);
-        topRightButtons.setFocusable(false);
-        topRightButtons.addView(createImageButton(R.drawable.ic_menu_external, v -> showGameMenu()));
-        topRightButtons.addView(createImageButton(
-                R.drawable.ic_close_external,
-                v -> requestPresentationEnd(PresentationEndReason.USER_CLOSE)));
-        rootLayout.addView(topRightButtons);
+    private String resolveHostName() {
+        Game game = Game.instance;
+        String hostName = game != null ? game.getPcName() : null;
+        if (hostName != null && !hostName.trim().isEmpty()) {
+            return hostName;
+        }
+        return getString(R.string.dock_status_default_host);
+    }
 
-        // Bottom-left button: Android keyboard toggle
-        LinearLayout bottomLeftButton = createButtonContainer(Gravity.BOTTOM | Gravity.START);
-        bottomLeftButton.setFocusable(false);
-        bottomLeftButton.addView(createImageButton(R.drawable.ic_android_keyboard, v -> _toggleKeyboard()));
-        rootLayout.addView(bottomLeftButton);
+    private void updateDockChrome() {
+        if (statusTitleView == null || statusSubtitleView == null) {
+            return;
+        }
+        statusTitleView.setText(resolveHostName());
+        int subtitleRes;
+        int statusColor;
+        switch (presentationState) {
+            case LAUNCHING_GAME:
+                subtitleRes = R.string.dock_status_starting;
+                statusColor = STATUS_COLOR_CONNECTING;
+                break;
+            case WAITING_FOR_CONTROLLER_FOCUS:
+                subtitleRes = R.string.dock_status_connecting;
+                statusColor = STATUS_COLOR_CONNECTING;
+                break;
+            case CONTROLLER_ACTIVE: {
+                // The subtitle always shows who owns physical input. Open on-screen
+                // keyboards are shown by the highlighted Phone keys / Full keys buttons.
+                Game game = Game.instance;
+                boolean remoteInput = game != null
+                        && isRemoteInputActive(game.isInputGrabbed(), hasWindowFocus());
+                if (remoteInput) {
+                    subtitleRes = R.string.dock_status_remote_input;
+                    statusColor = STATUS_COLOR_ACTIVE;
+                } else {
+                    subtitleRes = R.string.dock_status_phone_input;
+                    statusColor = STATUS_COLOR_CONNECTING;
+                }
+                break;
+            }
+            case ENDING:
+                subtitleRes = R.string.dock_status_ending;
+                statusColor = STATUS_COLOR_ENDING;
+                break;
+            default:
+                subtitleRes = R.string.dock_status_ready;
+                statusColor = STATUS_COLOR_IDLE;
+                break;
+        }
+        statusSubtitleView.setText(subtitleRes);
+        if (statusDotDrawable != null) {
+            statusDotDrawable.setColor(statusColor);
+        }
+        updateDockKeyboardUi();
+    }
 
-        // Bottom-center buttons
-//        LinearLayout bottomCenterButtons = createButtonContainer(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-//        bottomCenterButtons.setFocusable(false);
-//        rootLayout.addView(bottomCenterButtons);
+    private void updateDockKeyboardUi() {
+        if (softKeyboardButton != null) {
+            softKeyboardButton.setSelected(isImeVisible);
+        }
+        if (fullKeyboardButton != null) {
+            fullKeyboardButton.setSelected(isFullKeyboardVisible);
+        }
+    }
 
-        // Bottom-right button: Custom keyboard toggle
-        LinearLayout bottomRightButton = createButtonContainer(Gravity.BOTTOM | Gravity.END);
-        bottomRightButton.setFocusable(false);
-        bottomRightButton.addView(createImageButton(R.drawable.ic_fullscreen_keyboard, v -> _toggleFullKeyboard()));
-        rootLayout.addView(bottomRightButton);
+    private void handleExitPressed() {
+        if (shouldShowExitConfirmation(presentationState)) {
+            showExitConfirmation();
+        } else {
+            requestPresentationEnd(PresentationEndReason.USER_CLOSE);
+        }
+    }
+
+    private void showExitConfirmation() {
+        if (exitDialog != null && exitDialog.isShowing()) {
+            return;
+        }
+        exitDialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.dock_exit_dialog_title)
+                .setMessage(getString(R.string.dock_exit_dialog_message, resolveHostName()))
+                .setNegativeButton(R.string.dock_exit_dialog_cancel, (dialog, which) -> dialog.dismiss())
+                .setPositiveButton(R.string.dock_exit_dialog_confirm,
+                        (dialog, which) -> requestPresentationEnd(PresentationEndReason.USER_CLOSE))
+                .create();
+        exitDialog.setOnDismissListener(dialog -> {
+            if (exitDialog == dialog) {
+                exitDialog = null;
+            }
+        });
+        exitDialog.show();
+    }
+
+    private boolean isFullKeyboardShowing() {
+        return isFullKeyboardVisible
+                || (keyBoardLayoutController != null && keyBoardLayoutController.isKeyboardVisible());
+    }
+
+    private void hideFullKeyboard() {
+        if (keyBoardLayoutController != null && keyBoardLayoutController.isKeyboardVisible()) {
+            keyBoardLayoutController.hide();
+        }
+        isFullKeyboardVisible = false;
+        updateKeyboardVisibility(isImeVisible);
+    }
+
+    private void showSoftKeyboard() {
+        rootLayout.requestFocus();
+        WindowCompat.getInsetsController(getWindow(), rootLayout)
+                .show(WindowInsetsCompat.Type.ime());
+    }
+
+    private void hideSoftKeyboard(InputMethodManager inputManager) {
+        WindowCompat.getInsetsController(getWindow(), rootLayout)
+                .hide(WindowInsetsCompat.Type.ime());
+        if (inputManager != null) {
+            inputManager.hideSoftInputFromWindow(rootLayout.getWindowToken(), 0);
+        }
     }
 
     /**
-     * Toggles the visibility of the on-screen software keyboard.
+     * Toggles the Android soft keyboard. Mutually exclusive with the built-in full keyboard:
+     * showing one hides the other.
      */
     private void _toggleKeyboard() {
-        LimeLog.info("Toggling keyboard overlay on ExternalDisplayControlActivity");
         InputMethodManager inputManager = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        inputManager.toggleSoftInput(0, 0);
+        if (inputManager == null) {
+            return;
+        }
+        if (isFullKeyboardShowing()) {
+            hideFullKeyboard();
+            if (!isImeVisible) {
+                showSoftKeyboard();
+            }
+            LimeLog.info("Keyboard switch: full -> phone");
+            return;
+        }
+        if (isImeVisible) {
+            hideSoftKeyboard(inputManager);
+            LimeLog.info("Keyboard toggle: hiding phone keyboard");
+        } else {
+            showSoftKeyboard();
+            LimeLog.info("Keyboard toggle: showing phone keyboard requested");
+        }
     }
 
     private void initFullKeyboard(PreferenceConfiguration prefConfig) {
@@ -831,6 +1213,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
 
     private boolean requestControllerTakeover(Game game) {
         if (game == null || !game.isInPresentationMode()
+                || game.isFinishing() || game.isDestroyed()
                 || !isPresentationStateAlive(presentationState)) {
             return false;
         }
@@ -859,12 +1242,12 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
 
         boolean firstActivation = presentationState == PresentationState.WAITING_FOR_CONTROLLER_FOCUS;
         presentationState = PresentationState.CONTROLLER_ACTIVE;
-        userLeaving = false;
         rootLayout.requestFocus();
         retargetPresentationCaptureToController(game);
         game.onPresentationControllerWindowFocusChanged(true);
         game.setMetaKeyCaptureState(getComponentName(), true);
         game.onPresentationControllerActivated();
+        updateDockChrome();
         LimeLog.info("Presentation controller state=" + presentationState
                 + " firstActivation=" + firstActivation
                 + " windowFocus=" + hasWindowFocus()
@@ -880,6 +1263,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         }
 
         presentationState = PresentationState.ENDING;
+        updateDockChrome();
         LimeLog.info("Presentation controller ending reason=" + reason);
         Game game = Game.instance;
         if (game != null && game.isInPresentationMode()) {
@@ -894,7 +1278,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     private void finishFromGame(PresentationEndReason reason) {
         presentationState = PresentationState.ENDING;
         finishingFromGame = true;
-        userLeaving = false;
+        updateDockChrome();
         Game game = Game.instance;
         if (game != null) {
             game.setMetaKeyCaptureState(getComponentName(), false);
@@ -906,27 +1290,33 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     }
 
     /**
-     * Toggles the visibility of the full screen keyboard
+     * Toggles the built-in full-screen keyboard. Mutually exclusive with Android's soft
+     * keyboard: showing it hides the IME; hiding it never restores the IME.
      */
     private void _toggleFullKeyboard() {
-        if (keyBoardLayoutController == null) {
-            initFullKeyboard(prefConfig);
+        if (isFullKeyboardShowing()) {
+            hideFullKeyboard();
+            LimeLog.info("Keyboard toggle: hiding full keyboard");
             return;
         }
-        keyBoardLayoutController.toggleVisibility();
+        InputMethodManager inputManager = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (isImeVisible) {
+            hideSoftKeyboard(inputManager);
+        }
+        if (keyBoardLayoutController == null) {
+            initFullKeyboard(prefConfig);
+        } else {
+            keyBoardLayoutController.show();
+        }
+        isFullKeyboardVisible = keyBoardLayoutController != null
+                && keyBoardLayoutController.isKeyboardVisible();
+        updateKeyboardVisibility(isImeVisible || isFullKeyboardVisible);
+        LimeLog.info("Keyboard toggle: showing full keyboard");
     }
 
     public void toggleZoomMode(boolean callGame) {
-        if (Game.instance != null) {
-            if (callGame) {
-                Game.instance.toggleZoomMode();
-            } else {
-                if (Game.instance.isZoomModeEnabled()) {
-                    zoomButton.setAlpha(1.0f);
-                } else {
-                    zoomButton.setAlpha(0.5f);
-                }
-            }
+        if (callGame && Game.instance != null) {
+            Game.instance.toggleZoomMode();
         }
     }
 
@@ -936,28 +1326,6 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         if (gameMenu != null) {
             gameMenu.showMenu(null);
         }
-    }
-
-    // --- UI Factory Methods ---
-
-    private LinearLayout createButtonContainer(int gravity) {
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(LinearLayout.HORIZONTAL);
-        layout.setGravity(gravity);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, gravity);
-        layout.setLayoutParams(params);
-        return layout;
-    }
-
-    private ImageButton createImageButton(int imageResourceId, View.OnClickListener listener) {
-        ImageButton button = new ImageButton(this);
-        button.setImageResource(imageResourceId);
-        button.setBackgroundColor(Color.TRANSPARENT);
-        button.setFocusable(false);
-        button.setFocusableInTouchMode(false);
-        button.setOnClickListener(listener);
-        button.setLayoutParams(new LinearLayout.LayoutParams(dpToPx(56), dpToPx(56)));
-        return button;
     }
 
     // --- Utility Methods ---

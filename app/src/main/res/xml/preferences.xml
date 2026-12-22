@@ -140,7 +140,7 @@
 
         <EditTextPreference
             android:key="edit_diy_bitrate"
-            android:defaultValue="20"
+            android:defaultValue="40"
             android:dialogMessage="@string/dialog_manual_enter_bitrate"
             android:dialogTitle="@string/title_manual_enter_bitrate"
             android:singleLine="true"
@@ -212,10 +212,17 @@
             app:iconSpaceReserved="false" />
 
         <CheckBoxPreference
-            android:defaultValue="false"
+            android:defaultValue="true"
             android:key="checkbox_enable_fullexdisplay"
             android:summary="@string/summary_fullexdisplay_mode"
             android:title="@string/title_fullexdisplay_mode"
+            app:iconSpaceReserved="false" />
+
+        <CheckBoxPreference
+            android:defaultValue="true"
+            android:key="checkbox_dock_auto_connect"
+            android:summary="@string/summary_dock_auto_connect"
+            android:title="@string/title_dock_auto_connect"
             app:iconSpaceReserved="false" />
     </PreferenceCategory>
 

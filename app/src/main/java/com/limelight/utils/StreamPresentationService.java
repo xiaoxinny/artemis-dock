@@ -17,6 +17,7 @@ import android.view.Surface;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.preferences.PreferenceConfiguration;
 
@@ -65,8 +66,8 @@ public class StreamPresentationService extends Service implements GamePresentati
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("Artemis Streaming")
-                .setContentText("Streaming to external display")
+                .setContentTitle(getString(R.string.dock_notification_title))
+                .setContentText(getString(R.string.dock_notification_text))
                 .setSmallIcon(R.drawable.app_icon)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setOngoing(true);
@@ -108,10 +109,13 @@ public class StreamPresentationService extends Service implements GamePresentati
                 prefConfig,
                 preferredDisplayModeId);
         if (!presentation.showSafely()) {
-            failPresentation("Cannot show Presentation on display id=" + displayId);
+            String detail = presentation.getLastShowFailure();
+            failPresentation("Cannot show Presentation on display id=" + displayId
+                    + (detail != null ? ": " + detail : ""));
             return;
         }
         gamePresentation = presentation;
+        LimeLog.info("StreamPresentationService attached Presentation to display id=" + displayId);
     }
 
     @Override
@@ -162,6 +166,7 @@ public class StreamPresentationService extends Service implements GamePresentati
     }
 
     private void failPresentation(String reason) {
+        LimeLog.warning("StreamPresentationService failPresentation: " + reason);
         presentationFailureReason = reason;
         pendingSurfaceCallback = null;
         Log.w(TAG, reason);
@@ -193,7 +198,7 @@ public class StreamPresentationService extends Service implements GamePresentati
             if (notificationManager != null) {
                 NotificationChannel channel = new NotificationChannel(
                         CHANNEL_ID,
-                        "Stream Presentation",
+                        getString(R.string.dock_notification_channel),
                         NotificationManager.IMPORTANCE_LOW);
                 channel.setShowBadge(false);
                 notificationManager.createNotificationChannel(channel);

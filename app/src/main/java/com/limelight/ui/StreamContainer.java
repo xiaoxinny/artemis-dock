@@ -74,7 +74,7 @@ public class StreamContainer extends FrameLayout implements SurfaceHolder.Callba
         }
 
         this.game = game;
-        initInternal(prefConfig);
+        initInternal(prefConfig, false);
     }
 
     public void setSurfaceAvailableCallback(SurfaceAvailableCallback callback) {
@@ -86,10 +86,10 @@ public class StreamContainer extends FrameLayout implements SurfaceHolder.Callba
             return;
         }
         this.game = null;
-        initInternal(prefConfig);
+        initInternal(prefConfig, true);
     }
 
-    private void initInternal(PreferenceConfiguration prefConfig) {
+    private void initInternal(PreferenceConfiguration prefConfig, boolean presentationHost) {
         this.prefConfig = prefConfig;
         this.renderMode = mapIntToStreamMode(prefConfig.renderMode);
 
@@ -113,6 +113,15 @@ public class StreamContainer extends FrameLayout implements SurfaceHolder.Callba
             glSurfaceView.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
             mSurfaceView = glSurfaceView;
             addView(mSurfaceView, childParams);
+        }
+
+        if (presentationHost) {
+            // ColorOS 17 may not expose a default-z-order SurfaceView through the
+            // Presentation window surface. Keep the window transparent and place
+            // the video surface above it, keeping Presentation rendering reliable and transparent.
+            mSurfaceView.setBackground(null);
+            mSurfaceView.setWillNotDraw(true);
+            mSurfaceView.setZOrderOnTop(true);
         }
 
         mSurfaceView.getHolder().addCallback(this);

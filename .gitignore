@@ -47,3 +47,7 @@ app/.externalNativeBuild/
 
 # agent files
 AGENTS.md
+# Release signing credentials
+keystore.properties
+*.keystore
+*.jks

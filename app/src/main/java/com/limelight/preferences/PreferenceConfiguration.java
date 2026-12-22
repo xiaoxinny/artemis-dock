@@ -31,6 +31,11 @@ public class PreferenceConfiguration {
     }
 
     public static final String CUSTOM_BITRATE_PREF_STRING = "edit_diy_bitrate";
+    public static final String FULL_EXTERNAL_DISPLAY_PREF_STRING = "checkbox_enable_fullexdisplay";
+    public static final String AUTO_CONNECT_ON_DISPLAY_PREF_STRING = "checkbox_dock_auto_connect";
+    // Configured bitrate for the full external display dock mode. Sunshine deducts FEC,
+    // audio, and packet overhead, leaving roughly 31 Mbps of video at 40 Mbps configured.
+    public static final int FULL_EXTERNAL_DEFAULT_BITRATE_KBPS = 40000;
     public static final String CUSTOM_REFRESH_RATE_PREF_STRING = "custom_refresh_rate";
     public static final String CUSTOM_RESOLUTION_PREF_STRING = "edit_diy_w_h";
 
@@ -298,6 +303,9 @@ public class PreferenceConfiguration {
     public boolean enableNewAnalogStick;
 
     public boolean enableFullExDisplay;
+
+    // Auto-connect to the last dock host/app when an external display is attached.
+    public boolean autoConnectOnDisplay;
 
     //串流画面顶部居中显示
     public boolean alignDisplayTopCenter;
@@ -577,6 +585,9 @@ public class PreferenceConfiguration {
 
     public static int getDefaultBitrate(Context context) {
         SharedPreferences prefs = ProfilesManager.getInstance().getOverlayingSharedPreferences(context);
+        if (prefs.getBoolean(FULL_EXTERNAL_DISPLAY_PREF_STRING, true)) {
+            return FULL_EXTERNAL_DEFAULT_BITRATE_KBPS;
+        }
         return getDefaultBitrate(
                 prefs.getString(RESOLUTION_PREF_STRING, DEFAULT_RESOLUTION),
                 prefs.getString(FPS_PREF_STRING, DEFAULT_FPS));
@@ -836,11 +847,16 @@ private static int getFramePacingValue(Context context) {
             config.bitrate = getDefaultBitrate(context);
         }
 
-        config.meteredBitrate = prefs.getInt((METERED_BITRATE_PREF_STRING), 0);
-        if (config.meteredBitrate == 0) {
-            config.meteredBitrate = config.bitrate / 4;
+        int meteredBitrate = prefs.getInt((METERED_BITRATE_PREF_STRING), 0);
+        if (meteredBitrate == 0) {
+            // In Fully External Display Mode, use the full configured bitrate by default so
+            // desktop text stays sharp on metered links (for example, LTE fallback).
+            // Users can still set an explicit metered bitrate in Settings.
+            meteredBitrate = prefs.getBoolean(FULL_EXTERNAL_DISPLAY_PREF_STRING, true)
+                    ? config.bitrate : config.bitrate / 4;
             prefs.edit().putInt(METERED_BITRATE_PREF_STRING, 0).apply();
         }
+        config.meteredBitrate = meteredBitrate;
 
         String audioConfig = prefs.getString(AUDIO_CONFIG_PREF_STRING, DEFAULT_AUDIO_CONFIG);
         if (audioConfig.equals("71")) {
@@ -963,7 +979,8 @@ private static int getFramePacingValue(Context context) {
 
         config.enableNewAnalogStick=prefs.getBoolean(CHECKBOX_CHECKBOX_ENABLE_ANALOG_STICK_NEW,false);
 
-        config.enableFullExDisplay=prefs.getBoolean("checkbox_enable_fullexdisplay",false);
+        config.enableFullExDisplay=prefs.getBoolean(FULL_EXTERNAL_DISPLAY_PREF_STRING,true);
+        config.autoConnectOnDisplay=prefs.getBoolean(AUTO_CONNECT_ON_DISPLAY_PREF_STRING,true);
 
         config.alignDisplayTopCenter =prefs.getBoolean("checkbox_enable_view_top_center",false);
 
@@ -988,7 +1005,10 @@ private static int getFramePacingValue(Context context) {
 
         config.enableDeviceRumble=prefs.getBoolean("checkbox_enable_device_rumble", false);
 
-        config.enableCommitText = prefs.getBoolean(CHECKBOX_ENABLE_COMMIT_TEXT, DEFAULT_ENABLE_COMMIT_TEXT);
+        // Dock mode uses the Android soft keyboard as a text editor connection; force
+        // commit-text forwarding so the phone keyboard can attach and type into the remote.
+        config.enableCommitText = config.enableFullExDisplay
+                || prefs.getBoolean(CHECKBOX_ENABLE_COMMIT_TEXT, DEFAULT_ENABLE_COMMIT_TEXT);
 
         config.enableKeyboardSquare=prefs.getBoolean("checkbox_enable_keyboard_square",false);
 

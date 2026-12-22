@@ -194,7 +194,7 @@
     <string name="title_seekbar_bitrate">Video bitrate</string>
     <string name="summary_seekbar_bitrate">Increase for better image quality. Decrease to improve performance on slower connections.</string>
     <string name="title_seekbar_metered_bitrate">Video bitrate on metered networks</string>
-    <string name="summary_seekbar_metered_bitrate">High bitrates consume more data, lower bitrates improve smoothness in metered networks.\nSet 0 for ¼ of the above bitrate settings.</string>
+    <string name="summary_seekbar_metered_bitrate">High bitrates consume more data, lower bitrates improve smoothness in metered networks.\nSet 0 to use the full bitrate above in Fully External Display Mode (¼ of it otherwise).</string>
     <string name="suffix_seekbar_bitrate_mbps">Mbps</string>
     <string name="title_resolution_scale_factor">Resolution Scale Factor</string>
     <string name="summary_resolution_scale_factor">Server side requested virtual screen resolution will be multiplied by this factor. Streaming resolution are not affected.\ne.g. 120% will make 2000x1000 become 2400x1200.\nSetting a higher scale factor will improve image quality for some games.\nRequires Apollo to take effect.</string>
@@ -362,8 +362,6 @@
     <string name="pacing_smoothness">Prefer smoothest video (may significantly increase latency)</string>
 
 
-    <string name="keyboard_service_label">Artemis Physical keyboard</string>
-    <string name="accessibility_description_text">Only used when physical keyboard shortcut were intercepted by system. In some systems, several keyboard shortcut are defind and used by the Android system, causing them not being able to be passed through to the host PC. Artemis will not look through your input, nor collecting your password, credit card number or any other private information.</string>
 
 
     <!-- In Game menu -->
@@ -395,6 +393,7 @@
     <string name="game_menu_send_keys_win_d">Win + D</string>
     <string name="game_menu_send_keys_alt_b">ALT + B</string>
     <string name="game_menu_send_keys_win_g">Win + G (Xbox Game Bar)</string>
+    <string name="game_menu_send_keys_alt_tab">Alt + Tab (Switch remote windows)</string>
     <string name="game_menu_send_keys_ctrl_alt_tab">Ctrl + Alt + Tab</string>
     <string name="game_menu_send_keys_shift_tab">Shift + Tab (Steam Overlay)</string>
     <string name="game_menu_send_keys_alt_enter">Alt + Enter</string>
@@ -501,8 +500,35 @@
     <string name="title_free_analog_stick_opacity">Free Analog Stick Background Opacity</string>
     <string name="title_exdisplay_mode">External Display Mode (Beta)</string>
     <string name="title_fullexdisplay_mode">Fully External Display Mode (Beta)</string>
+    <string name="title_dock_auto_connect">Auto-connect on monitor attach</string>
     <string name="summary_exdisplay_mode">Stream display on the monitor, virtual buttons and performance information and other controls on the phone screen.</string>
     <string name="summary_fullexdisplay_mode">Allows full immersive secondary screen mode with automatically matched refresh rate and resolution. Manual settings won\'t apply in this mode.</string>
+    <string name="summary_dock_auto_connect">Connect to the last dock host and start its last app when a monitor is attached while the PC list or a PC\'s app list is open. Unplugging re-arms it; a manual Exit is not auto-restarted.</string>
+
+    <!-- Artemis Dock controller chrome -->
+    <string name="dock_status_default_host">Artemis Dock</string>
+    <string name="dock_status_starting">Starting stream…</string>
+    <string name="dock_status_connecting">Connecting controller…</string>
+    <string name="dock_status_active">Touchpad active</string>
+    <string name="dock_status_remote_input">Remote input</string>
+    <string name="dock_status_phone_input">Phone input</string>
+    <string name="dock_status_phone_keyboard">Phone keyboard</string>
+    <string name="dock_status_full_keyboard">Full keyboard</string>
+    <string name="dock_status_ending">Ending session…</string>
+    <string name="dock_status_ready">Ready</string>
+    <string name="dock_action_menu">Menu</string>
+    <string name="dock_action_keys">Phone keys</string>
+    <string name="dock_action_full_keys">Full keys</string>
+    <string name="dock_action_exit">Exit</string>
+    <string name="dock_exit_dialog_title">End streaming session?</string>
+    <string name="dock_exit_dialog_message">Disconnect from %1$s and stop streaming to the monitor?</string>
+    <string name="dock_exit_dialog_confirm">End session</string>
+    <string name="dock_exit_dialog_cancel">Cancel</string>
+    <string name="dock_notification_channel">Dock streaming</string>
+    <string name="dock_notification_title">Artemis Dock</string>
+    <string name="dock_notification_text">Streaming to external display · Tap to open controls</string>
+    <string name="dock_phone_status_message">Streaming to %1$s on the external display</string>
+    <string name="dock_phone_status_hint">Open the dock from the ongoing notification to return to controls</string>
     <string name="title_top_center_display">Display in Top Center</string>
     <string name="summary_top_center_display">Streaming picture will be aligned to the top of the screen instead of centered when resolution is not native.</string>
     <string name="title_touch_sensitivity">Touch Screen Sensitivity</string>

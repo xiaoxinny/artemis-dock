@@ -179,20 +179,23 @@ public class StreamConfiguration {
         return height;
     }
     
-    public int getRefreshRate() {
-        if (refreshRate == (int)refreshRate) {
-            return (int)refreshRate;
-        } else {
-            return (int)(refreshRate * 1000);
+    static int encodeRefreshRate(float rate) {
+        // Display.Mode rates are floats and near-integer modes often come back as
+        // 60.000004 or 240.00002. Treat values within 5 mHz of an integer as integer Hz;
+        // otherwise encode the fractional rate as milli-fps (59.94 -> 59940).
+        float rounded = Math.round(rate);
+        if (Math.abs(rate - rounded) < 0.005f) {
+            return (int) rounded;
         }
+        return (int)(rate * 1000);
+    }
+
+    public int getRefreshRate() {
+        return encodeRefreshRate(refreshRate);
     }
 
     public int getLaunchRefreshRate() {
-        if (launchRefreshRate == (int)launchRefreshRate) {
-            return (int) launchRefreshRate;
-        } else {
-            return (int)(launchRefreshRate * 1000);
-        }
+        return encodeRefreshRate(launchRefreshRate);
     }
 
     public boolean getVirtualDisplay() { return virtualDisplay; }

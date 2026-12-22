@@ -2,7 +2,8 @@ package com.limelight.utils;
 
 import android.app.Presentation;
 import android.content.Context;
-import android.graphics.PixelFormat;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -29,6 +30,7 @@ public class GamePresentation extends Presentation implements StreamContainer.Su
     private StreamContainer streamContainer;
     private Surface currentSurface;
     private boolean surfaceReady;
+    private String lastShowFailure;
 
     public GamePresentation(Context outerContext,
                             Display display,
@@ -66,7 +68,11 @@ public class GamePresentation extends Presentation implements StreamContainer.Su
 
         try {
             Window window = getWindow();
-            window.setFormat(PixelFormat.OPAQUE);
+            // Keep the Presentation window transparent and let the video
+            // SurfaceView composite above it. This is required on ColorOS 17,
+            // where an opaque window layer otherwise covers a default-z-order
+            // SurfaceView (validated for reliable transparent Presentation rendering).
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                     && shouldApplyPreferredDisplayMode(preferredDisplayModeId)) {
@@ -81,15 +87,22 @@ public class GamePresentation extends Presentation implements StreamContainer.Su
     }
 
     public boolean showSafely() {
+        lastShowFailure = null;
         try {
             super.show();
             return true;
         } catch (WindowManager.InvalidDisplayException e) {
+            lastShowFailure = e.toString();
             Log.w(TAG, "Cannot show GamePresentation on display " + getDisplay() + ": " + e);
         } catch (RuntimeException e) {
+            lastShowFailure = e.toString();
             Log.w(TAG, "Cannot show GamePresentation: " + e);
         }
         return false;
+    }
+
+    public String getLastShowFailure() {
+        return lastShowFailure;
     }
 
     @Override

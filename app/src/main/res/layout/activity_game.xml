@@ -5,6 +5,51 @@
     android:layout_height="match_parent"
     tools:context=".Game" >
 
+    <LinearLayout
+        android:id="@+id/presentationPhoneStatus"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/bg_presentation_phone_status"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="32dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:layout_width="104dp"
+            android:layout_height="104dp"
+            android:importantForAccessibility="no"
+            android:src="@mipmap/ic_launcher_foreground" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:fontFamily="sans-serif-medium"
+            android:text="@string/dock_notification_title"
+            android:textColor="#EAF3FF"
+            android:textSize="26sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/presentationPhoneStatusMessage"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="center"
+            android:textColor="#A9C7DD"
+            android:textSize="15sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:gravity="center"
+            android:text="@string/dock_phone_status_hint"
+            android:textColor="#35D6BE"
+            android:textSize="13sp" />
+    </LinearLayout>
+
     <View
         android:id="@+id/backgroundTouchView"
         android:layout_width="match_parent"

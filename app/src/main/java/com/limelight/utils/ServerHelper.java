@@ -2,6 +2,7 @@ package com.limelight.utils;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.Intent;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
@@ -9,6 +10,7 @@ import android.view.Display;
 import android.widget.Toast;
 
 import androidx.annotation.RequiresApi;
+import androidx.preference.PreferenceManager;
 
 import com.limelight.AppView;
 import com.limelight.Game;
@@ -34,6 +36,96 @@ import java.util.ArrayList;
 
 public class ServerHelper {
     public static final String CONNECTION_TEST_SERVER = "android.conntest.moonlight-stream.org";
+
+    private static final String DOCK_LAST_PC_UUID_PREF = "dock_last_pc_uuid";
+    private static final String DOCK_LAST_APP_NAME_PREF = "dock_last_app_name";
+    private static final String DOCK_LAST_APP_UUID_PREF = "dock_last_app_uuid";
+    private static final String DOCK_LAST_APP_ID_PREF = "dock_last_app_id";
+    private static final String DOCK_LAST_APP_HDR_PREF = "dock_last_app_hdr";
+    private static final String DOCK_LAUNCH_GUARD_DISPLAY_PREF = "dock_launch_guard_display_id";
+
+    public static final class LastDockTarget {
+        public final String pcUuid;
+        public final String appName;
+        public final String appUuid;
+        public final int appId;
+        public final boolean appHdr;
+
+        public LastDockTarget(String pcUuid, String appName, String appUuid,
+                              int appId, boolean appHdr) {
+            this.pcUuid = pcUuid;
+            this.appName = appName;
+            this.appUuid = appUuid;
+            this.appId = appId;
+            this.appHdr = appHdr;
+        }
+
+        public NvApp toNvApp() {
+            return new NvApp(appName, appUuid, appId, appHdr);
+        }
+    }
+
+    public static void saveLastDockTarget(Context context, ComputerDetails computer, NvApp app) {
+        if (context == null || computer == null || computer.uuid == null || app == null) {
+            return;
+        }
+        SharedPreferences.Editor editor = PreferenceManager.getDefaultSharedPreferences(context).edit();
+        editor.putString(DOCK_LAST_PC_UUID_PREF, computer.uuid);
+        editor.putString(DOCK_LAST_APP_NAME_PREF, app.getAppName());
+        editor.putString(DOCK_LAST_APP_UUID_PREF, app.getAppUUID());
+        editor.putInt(DOCK_LAST_APP_ID_PREF, app.getAppId());
+        editor.putBoolean(DOCK_LAST_APP_HDR_PREF, app.isHdrSupported());
+        editor.apply();
+    }
+
+    public static LastDockTarget getLastDockTarget(Context context) {
+        if (context == null) {
+            return null;
+        }
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        String pcUuid = prefs.getString(DOCK_LAST_PC_UUID_PREF, null);
+        if (pcUuid == null || pcUuid.isEmpty()) {
+            return null;
+        }
+        return new LastDockTarget(
+                pcUuid,
+                prefs.getString(DOCK_LAST_APP_NAME_PREF, null),
+                prefs.getString(DOCK_LAST_APP_UUID_PREF, null),
+                prefs.getInt(DOCK_LAST_APP_ID_PREF, 0),
+                prefs.getBoolean(DOCK_LAST_APP_HDR_PREF, false));
+    }
+
+    public static void markDockLaunchGuard(Context context, int displayId) {
+        if (context == null || displayId == Display.INVALID_DISPLAY) {
+            return;
+        }
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putInt(DOCK_LAUNCH_GUARD_DISPLAY_PREF, displayId)
+                .apply();
+    }
+
+    public static int getDockLaunchGuardDisplayId(Context context) {
+        if (context == null) {
+            return Display.INVALID_DISPLAY;
+        }
+        return PreferenceManager.getDefaultSharedPreferences(context)
+                .getInt(DOCK_LAUNCH_GUARD_DISPLAY_PREF, Display.INVALID_DISPLAY);
+    }
+
+    public static void clearDockLaunchGuardForDisplay(Context context, int displayId) {
+        if (context != null && getDockLaunchGuardDisplayId(context) == displayId) {
+            clearDockLaunchGuard(context);
+        }
+    }
+
+    public static void clearDockLaunchGuard(Context context) {
+        if (context == null) {
+            return;
+        }
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .remove(DOCK_LAUNCH_GUARD_DISPLAY_PREF)
+                .apply();
+    }
 
     public static ComputerDetails.AddressTuple getCurrentAddressFromComputer(ComputerDetails computer) throws IOException {
         if (computer.activeAddress == null) {
@@ -130,6 +222,8 @@ public class ServerHelper {
 
         if (secondaryDisplay != null) {
             int secondaryDisplayId = secondaryDisplay.getDisplayId();
+            saveLastDockTarget(parent, computer, app);
+            markDockLaunchGuard(parent, secondaryDisplayId);
             gameIntent.putExtra(Game.EXTRA_DISPLAY_ID, secondaryDisplayId);
             Intent touchpadIntent = new Intent(parent, ExternalDisplayControlActivity.class);
             touchpadIntent.putExtra(ExternalDisplayControlActivity.EXTRA_LAUNCH_INTENT, gameIntent);

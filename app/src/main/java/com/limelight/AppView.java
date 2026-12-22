@@ -19,6 +19,7 @@ import com.limelight.ui.AdapterFragment;
 import com.limelight.ui.AdapterFragmentCallbacks;
 import com.limelight.utils.CacheHelper;
 import com.limelight.utils.Dialog;
+import com.limelight.utils.ExternalDisplayControlActivity;
 import com.limelight.utils.ServerHelper;
 import com.limelight.utils.ShortcutHelper;
 import com.limelight.utils.SpinnerDialog;
@@ -27,17 +28,20 @@ import com.limelight.utils.UiHelper;
 import android.app.Activity;
 import android.app.Service;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.hardware.display.DisplayManager;
 import android.graphics.drawable.BitmapDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.view.ContextMenu;
+import android.view.Display;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
@@ -71,6 +75,13 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
     private HashSet<Integer> hiddenAppIds = new HashSet<>();
 
     private PreferenceConfiguration prefConfig;
+
+    private DisplayManager dockDisplayManager;
+    private DisplayManager.DisplayListener dockDisplayListener;
+    private boolean dockDisplayListenerRegistered;
+    private String pendingAutoConnectPcUuid;
+    private int pendingAutoConnectDisplayId = Display.INVALID_DISPLAY;
+    private boolean autoConnectLaunchInFlight;
 
     private final static int START_OR_RESUME_ID = 1;
     private final static int QUIT_ID = 2;
@@ -143,6 +154,13 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            maybeAutoConnectDock("service-connected");
+                        }
+                    });
+
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
                             if (isFinishing() || isChangingConfigurations()) {
                                 return;
                             }
@@ -203,6 +221,16 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
                 // Do nothing if updates are suspended
                 if (suspendGridUpdates) {
                     return;
+                }
+
+                if (pendingAutoConnectPcUuid != null
+                        && pendingAutoConnectPcUuid.equals(details.uuid)) {
+                    AppView.this.runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            maybeLaunchPendingAutoConnectDock(details);
+                        }
+                    });
                 }
 
                 // Don't care about other computers
@@ -383,6 +411,8 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
         SpinnerDialog.closeDialogs(this);
         Dialog.closeDialogs();
 
+        unregisterDockDisplayListener();
+
         if (managerBinder != null) {
             unbindService(serviceConnection);
         }
@@ -392,11 +422,17 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
     protected void onResume() {
         super.onResume();
 
+        if (ExternalDisplayControlActivity.returnToActivePresentationController(this)) {
+            return;
+        }
+
         // Display a decoder crash notification if we've returned after a crash
         UiHelper.showDecoderCrashDialog(this);
 
         inForeground = true;
         startComputerUpdates();
+        registerDockDisplayListener();
+        maybeAutoConnectDock("resumed");
 
         ExtendedFloatingActionButton profilesButton = findViewById(R.id.profilesButton);
         // User report Samsung and Xiaomi devices have this problem
@@ -418,7 +454,168 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
         super.onPause();
 
         inForeground = false;
+        unregisterDockDisplayListener();
+        pendingAutoConnectPcUuid = null;
+        pendingAutoConnectDisplayId = Display.INVALID_DISPLAY;
+        autoConnectLaunchInFlight = false;
         stopComputerUpdates();
+    }
+
+    private boolean isDockPresentationSessionActive() {
+        Game game = Game.instance;
+        return game != null && game.isInPresentationMode();
+    }
+
+    private void registerDockDisplayListener() {
+        if (dockDisplayListenerRegistered) {
+            return;
+        }
+        dockDisplayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        if (dockDisplayManager == null) {
+            return;
+        }
+        dockDisplayListener = new DisplayManager.DisplayListener() {
+            @Override
+            public void onDisplayAdded(int displayId) {
+                LimeLog.info("Dock display added id=" + displayId + " from AppView");
+                if (!isDockPresentationSessionActive()) {
+                    // A replugged monitor may reuse the previous display id.
+                    ServerHelper.clearDockLaunchGuardForDisplay(AppView.this, displayId);
+                }
+                maybeAutoConnectDock("display-added");
+            }
+
+            @Override
+            public void onDisplayRemoved(int displayId) {
+                LimeLog.info("Dock display removed id=" + displayId + " from AppView");
+                ServerHelper.clearDockLaunchGuardForDisplay(AppView.this, displayId);
+                if (ServerHelper.getSecondaryDisplay(AppView.this) == null) {
+                    ServerHelper.clearDockLaunchGuard(AppView.this);
+                }
+                if (displayId == pendingAutoConnectDisplayId) {
+                    pendingAutoConnectPcUuid = null;
+                    pendingAutoConnectDisplayId = Display.INVALID_DISPLAY;
+                }
+                autoConnectLaunchInFlight = false;
+            }
+
+            @Override
+            public void onDisplayChanged(int displayId) {
+                if (displayId != Display.DEFAULT_DISPLAY) {
+                    maybeAutoConnectDock("display-changed");
+                }
+            }
+        };
+        dockDisplayManager.registerDisplayListener(dockDisplayListener, null);
+        dockDisplayListenerRegistered = true;
+    }
+
+    private void unregisterDockDisplayListener() {
+        if (dockDisplayListenerRegistered && dockDisplayManager != null && dockDisplayListener != null) {
+            dockDisplayManager.unregisterDisplayListener(dockDisplayListener);
+        }
+        dockDisplayListenerRegistered = false;
+        dockDisplayListener = null;
+        dockDisplayManager = null;
+    }
+
+    private void maybeAutoConnectDock(String reason) {
+        if (pendingAutoConnectPcUuid != null) {
+            tryStartPendingAutoConnectDock();
+            return;
+        }
+
+        PreferenceConfiguration prefConfig = PreferenceConfiguration.readPreferences(this);
+        Display secondary = prefConfig.enableFullExDisplay
+                ? ServerHelper.getSecondaryDisplay(this) : null;
+        int secondaryDisplayId = secondary != null ? secondary.getDisplayId() : Display.INVALID_DISPLAY;
+        boolean shouldAutoConnect = PcView.shouldAutoConnectDock(
+                prefConfig.enableFullExDisplay,
+                prefConfig.autoConnectOnDisplay,
+                inForeground,
+                isFinishing() || isDestroyed(),
+                secondary != null,
+                secondaryDisplayId,
+                ServerHelper.getDockLaunchGuardDisplayId(this),
+                isDockPresentationSessionActive(),
+                ExternalDisplayControlActivity.instance != null);
+        if (!shouldAutoConnect) {
+            return;
+        }
+
+        ServerHelper.LastDockTarget target = ServerHelper.getLastDockTarget(this);
+        if (target == null) {
+            return;
+        }
+        pendingAutoConnectPcUuid = target.pcUuid;
+        pendingAutoConnectDisplayId = secondaryDisplayId;
+        LimeLog.info("Dock auto-connect armed display=" + secondaryDisplayId
+                + " pc=" + target.pcUuid + " app=" + target.appName
+                + " reason=" + reason + " from AppView");
+        tryStartPendingAutoConnectDock();
+    }
+
+    private void tryStartPendingAutoConnectDock() {
+        if (pendingAutoConnectPcUuid == null || managerBinder == null
+                || autoConnectLaunchInFlight || !inForeground) {
+            return;
+        }
+        PreferenceConfiguration prefConfig = PreferenceConfiguration.readPreferences(this);
+        if (!prefConfig.enableFullExDisplay || !prefConfig.autoConnectOnDisplay) {
+            return;
+        }
+        Display secondary = ServerHelper.getSecondaryDisplay(this);
+        if (secondary == null || secondary.getDisplayId() != pendingAutoConnectDisplayId) {
+            pendingAutoConnectPcUuid = null;
+            pendingAutoConnectDisplayId = Display.INVALID_DISPLAY;
+            return;
+        }
+        ComputerDetails details = managerBinder.getComputer(pendingAutoConnectPcUuid);
+        if (details != null) {
+            maybeLaunchPendingAutoConnectDock(details);
+        }
+    }
+
+    private void maybeLaunchPendingAutoConnectDock(ComputerDetails details) {
+        if (pendingAutoConnectPcUuid == null || details == null || !inForeground
+                || autoConnectLaunchInFlight || managerBinder == null) {
+            return;
+        }
+        if (!pendingAutoConnectPcUuid.equals(details.uuid)) {
+            return;
+        }
+        if (details.state != ComputerDetails.State.ONLINE
+                || details.activeAddress == null
+                || details.pairState != PairingManager.PairState.PAIRED) {
+            return;
+        }
+        PreferenceConfiguration prefConfig = PreferenceConfiguration.readPreferences(this);
+        if (!prefConfig.enableFullExDisplay || !prefConfig.autoConnectOnDisplay) {
+            return;
+        }
+        Display secondary = ServerHelper.getSecondaryDisplay(this);
+        if (secondary == null || secondary.getDisplayId() != pendingAutoConnectDisplayId) {
+            return;
+        }
+        if (isDockPresentationSessionActive() || ExternalDisplayControlActivity.instance != null
+                || ServerHelper.getDockLaunchGuardDisplayId(this) == pendingAutoConnectDisplayId) {
+            return;
+        }
+        ServerHelper.LastDockTarget target = ServerHelper.getLastDockTarget(this);
+        if (target == null || !target.pcUuid.equals(pendingAutoConnectPcUuid)) {
+            return;
+        }
+
+        pendingAutoConnectPcUuid = null;
+        pendingAutoConnectDisplayId = Display.INVALID_DISPLAY;
+        autoConnectLaunchInFlight = true;
+        try {
+            LimeLog.info("Dock auto-connect launching pc=" + details.name
+                    + " app=" + target.appName + " id=" + target.appId + " from AppView");
+            ServerHelper.doStart(this, target.toNvApp(), details, managerBinder, false);
+        } finally {
+            autoConnectLaunchInFlight = false;
+        }
     }
 
     @Override

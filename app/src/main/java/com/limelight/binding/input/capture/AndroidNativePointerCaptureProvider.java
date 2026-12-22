@@ -156,11 +156,24 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
     public void onWindowFocusChanged(boolean focusActive) {
         captureHandler.removeCallbacks(recaptureRunnable);
 
+        if (!focusActive) {
+            // Release pointer capture when focus is lost so hardware input returns to
+            // the phone. isCapturing stays true so focus gain can re-arm capture.
+            if (targetView.hasPointerCapture()) {
+                targetView.releasePointerCapture();
+            }
+            return;
+        }
+
         // NB: We have to check cursor visibility here because Android pointer capture
         // doesn't support capturing the cursor while it's visible. Enabling pointer
         // capture implicitly hides the cursor.
-        if (!focusActive || !isCapturing || isCursorVisible) {
+        if (!isCapturing || isCursorVisible) {
             return;
+        }
+
+        if (targetView.isAttachedToWindow() && targetView.hasWindowFocus()) {
+            requestPointerCaptureIfReady();
         }
 
         // Recapture the pointer if focus was regained. On Android Q,

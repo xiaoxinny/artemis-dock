@@ -1,3 +1,22 @@
+# Artemis Dock
+
+Artemis Dock is a docked-phone controller fork of [Artemis Android](https://github.com/ClassicOldSong/moonlight-android) (GPL-3.0). It streams a full-screen desktop from a Sunshine/Apollo host to an external monitor over USB-C DisplayPort while the phone acts as the touchpad, keyboard and remote-control surface.
+
+- **External-display dock mode:** Full External Display Mode is enabled by default. Video is shown on the external display through an Android `Presentation` hosted in a foreground service, with a separate controller UI on the phone. Backgrounding the app keeps the stream alive; use the ongoing notification, Recents, launcher or Alt+Tab to return to the controller.
+- **Dock controls:** floating top bar with host and state, **Phone keys** (Android soft keyboard forwarded to the remote), **Full keys** (built-in PC keyboard), **Menu** and **Exit** with confirmation. Phone/Full keyboards are mutually exclusive and buttons use haptic feedback. Drag to move, tap to click, two-finger scroll; no persistent touchpad overlay. Default dock bitrate is 40 Mbps.
+- **Input ownership:** pointer/keyboard capture is released to the phone when the controller loses focus (Home, Recents, other apps) and restored on return. The top bar shows `Remote input` or `Phone input`; toggle with **Ctrl+Alt+Shift+Z**. While `Phone input` is active, soft-keyboard text is not forwarded to the remote.
+- **Remote Alt+Tab:** Android reserves plain hardware Alt+Tab for phone recent apps. Use **Ctrl+Alt+Shift+T** or **Menu → Send special keys → Alt + Tab (Switch remote windows)** to send Alt+Tab to the remote desktop. Returning to the app via Recents/launcher/Alt+Tab restores the live controller.
+- **Auto-connect on monitor attach:** remembers the last dock host/app and connects once when an external display is attached while the PC list or app list is open (Settings option, default on). Unplug/replug re-arms it; a manual Exit is not auto-restarted.
+- **Background survival:** background controller cleanup does not end the presentation session, the controller is recreated on return, and a partial wake lock is held while a dock session is active so CPU/network survive phone screen-off. If an OEM battery manager still force-stops the app, allow unrestricted background activity for Artemis Dock.
+- **Recents/task cleanup:** the headless stream-host Activity uses its own excluded task; if it is shown briefly it displays a branded "Streaming to <host> on the external display" status view instead of a black window, with recents screenshots disabled on Android 13+.
+- **Manifest and packaging:** the manifest omits unnecessary sensitive permissions/components (legacy storage/telephony, Android TV EPG/poster components and the optional accessibility service) for clean package-installation checks; settings remain complete. Release label is **Artemis Dock** (`com.xiaoxin.artemisdock`, signed release) and debug uses `com.xiaoxin.artemisdock.debug` (can coexist). Release builds write no debug file log and use the `Dock streaming` notification channel.
+- **Clipboard:** upstream Smart Clipboard Sync and Menu → Upload/Fetch Clipboard are present, but require an Apollo-compatible host exposing `/actions/clipboard`; stock Sunshine does not provide that endpoint.
+- **Downloads and source:** signed APKs, SHA-256 sums and complete corresponding source (including the `moonlight-common-c` submodule) are published on [GitHub Releases](https://github.com/xiaoxinny/artemis-dock/releases). Source is at [xiaoxinny/artemis-dock](https://github.com/xiaoxinny/artemis-dock).
+- **Build:** `./gradlew :app:assembleNonRoot_gameRelease` (uses release signing properties when provided via `ARTEMIS_DOCK_KEYSTORE_PROPERTIES` or an untracked root `keystore.properties`; otherwise builds unsigned) and `:app:assembleNonRoot_gameDebug`. Signing credentials are not committed.
+- **License (GPL-3.0):** [`LICENSE.txt`](LICENSE.txt) is retained unmodified; upstream attribution, source references and a summary of fork modifications are in [`NOTICE.md`](NOTICE.md).
+
+---
+
 # Artemis Android
 
 Previously named Moonlight Noir
