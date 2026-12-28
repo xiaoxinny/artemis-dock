@@ -148,6 +148,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     private DisplayManager.DisplayListener externalDisplayListener;
     private int externalDisplayId = Display.DEFAULT_DISPLAY;
+    private static final long EXTERNAL_DISPLAY_REMOVAL_VERIFY_MS = 500;
+    private boolean dockControllerPrivacyActive = true;
+    private Runnable pendingExternalDisplayRemovalCheck;
 
     private int lastButtonState = 0;
 
@@ -1119,32 +1122,83 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         externalDisplayListener = new DisplayManager.DisplayListener() {
             @Override
             public void onDisplayAdded(int displayId) {
+                if (displayId == externalDisplayId) {
+                    handleExternalDisplayAvailable("added");
+                }
             }
 
             @Override
             public void onDisplayRemoved(int displayId) {
                 if (displayId == externalDisplayId || getSecondaryDisplay(getBaseContext()) == null) {
-                    ServerHelper.clearDockLaunchGuard(getBaseContext());
-                    if (inPresentationMode) {
-                        endExternalPresentationSession(
-                                ExternalDisplayControlActivity.PresentationEndReason.DISPLAY_REMOVED,
-                                "External display removed id=" + displayId);
-                    }
-                    else {
-                        handleDisplayRemoved();
-                        finish();
-                    }
+                    scheduleExternalDisplayRemovalCheck(displayId);
                 }
             }
 
             @Override
             public void onDisplayChanged(int displayId) {
+                if (displayId == externalDisplayId) {
+                    handleExternalDisplayAvailable("changed");
+                }
             }
         };
         displayManager.registerDisplayListener(externalDisplayListener, null);
     }
 
+    private void handleExternalDisplayAvailable(String reason) {
+        if (pendingExternalDisplayRemovalCheck != null) {
+            timerHandler.removeCallbacks(pendingExternalDisplayRemovalCheck);
+            pendingExternalDisplayRemovalCheck = null;
+            LimeLog.info("External display removal event cancelled; display still present reason=" + reason);
+        }
+        if (inPresentationMode && streamPresentationService != null) {
+            streamPresentationService.onDisplayAvailabilityChanged();
+        }
+    }
+
+    private void scheduleExternalDisplayRemovalCheck(final int removedDisplayId) {
+        if (pendingExternalDisplayRemovalCheck != null) {
+            timerHandler.removeCallbacks(pendingExternalDisplayRemovalCheck);
+        }
+        pendingExternalDisplayRemovalCheck = () -> {
+            pendingExternalDisplayRemovalCheck = null;
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            boolean stillPresent = false;
+            DisplayManager displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+            if (externalDisplayId != Display.DEFAULT_DISPLAY && displayManager != null) {
+                Display display = displayManager.getDisplay(externalDisplayId);
+                stillPresent = display != null;
+            } else {
+                stillPresent = getSecondaryDisplay(getBaseContext()) != null;
+            }
+            if (stillPresent) {
+                LimeLog.info("External display removal event was transient; keeping session alive id="
+                        + removedDisplayId);
+                if (inPresentationMode && streamPresentationService != null) {
+                    streamPresentationService.onDisplayAvailabilityChanged();
+                }
+                return;
+            }
+            ServerHelper.clearDockLaunchGuard(getBaseContext());
+            if (inPresentationMode) {
+                endExternalPresentationSession(
+                        ExternalDisplayControlActivity.PresentationEndReason.DISPLAY_REMOVED,
+                        "External display removed id=" + removedDisplayId);
+            }
+            else {
+                handleDisplayRemoved();
+                finish();
+            }
+        };
+        timerHandler.postDelayed(pendingExternalDisplayRemovalCheck, EXTERNAL_DISPLAY_REMOVAL_VERIFY_MS);
+    }
+
     private void unregisterExternalDisplayRemovalListener() {
+        if (pendingExternalDisplayRemovalCheck != null && timerHandler != null) {
+            timerHandler.removeCallbacks(pendingExternalDisplayRemovalCheck);
+            pendingExternalDisplayRemovalCheck = null;
+        }
         if (externalDisplayListener == null) {
             return;
         }
@@ -1956,6 +2010,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         LimeLog.info("Surface is available, starting connection...");
         attemptedConnection = true;
         decoderRenderer.setRenderTarget(renderTarget);
+        if (streamPresentationService != null) {
+            decoderRenderer.setRenderingSuspended(streamPresentationService.isPrivacyActive());
+        }
         conn.start(new AndroidAudioRenderer(Game.this, prefConfig.playHostAudio),
                 decoderRenderer, Game.this);
     }
@@ -1966,6 +2023,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
         if (boundToPresentationService) {
             if (streamPresentationService != null) {
+                streamPresentationService.setControllerPrivacyActive(dockControllerPrivacyActive);
                 streamPresentationService.requestSurface(() -> tryStartStream(streamPresentationService.getSurface()));
             }
             return;
@@ -1996,11 +2054,33 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
                     @Override
                     public void onPresentationSurfaceDestroyed() {
-                        endExternalPresentationSession(
-                                ExternalDisplayControlActivity.PresentationEndReason.CONNECTION_ERROR,
-                                "Presentation surface destroyed");
+                        LimeLog.warning("Presentation surface destroyed; keeping dock session alive");
+                        if (decoderRenderer != null) {
+                            decoderRenderer.notifyRenderSurfaceUnavailable();
+                        }
+                    }
+
+                    @Override
+                    public void onPresentationSurfaceAvailable(Surface surface) {
+                        if (!inPresentationMode || presentationSessionEnding
+                                || surface == null || !surface.isValid()) {
+                            return;
+                        }
+                        if (!attemptedConnection) {
+                            tryStartStream(surface);
+                        } else if (decoderRenderer != null) {
+                            decoderRenderer.updateRenderTarget(surface);
+                        }
+                    }
+
+                    @Override
+                    public void onPresentationPrivacyChanged(boolean privateActive) {
+                        if (decoderRenderer != null) {
+                            decoderRenderer.setRenderingSuspended(privateActive);
+                        }
                     }
                 });
+                streamPresentationService.setControllerPrivacyActive(dockControllerPrivacyActive);
                 streamPresentationService.requestSurface(() -> tryStartStream(streamPresentationService.getSurface()));
             }
 
@@ -2024,6 +2104,16 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                                                        boolean presentationSessionEnding,
                                                        boolean finishing) {
         return inPresentationMode && !presentationSessionEnding && !finishing;
+    }
+
+    public void setDockControllerPrivacyActive(boolean active) {
+        if (dockControllerPrivacyActive != active) {
+            LimeLog.info("Dock controller privacy active=" + active);
+        }
+        dockControllerPrivacyActive = active;
+        if (inPresentationMode && streamPresentationService != null) {
+            streamPresentationService.setControllerPrivacyActive(active);
+        }
     }
 
     public void endExternalPresentationSession(

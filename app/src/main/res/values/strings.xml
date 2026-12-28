@@ -504,6 +504,8 @@
     <string name="summary_exdisplay_mode">Stream display on the monitor, virtual buttons and performance information and other controls on the phone screen.</string>
     <string name="summary_fullexdisplay_mode">Allows full immersive secondary screen mode with automatically matched refresh rate and resolution. Manual settings won\'t apply in this mode.</string>
     <string name="summary_dock_auto_connect">Connect to the last dock host and start its last app when a monitor is attached while the PC list or a PC\'s app list is open. Unplugging re-arms it; a manual Exit is not auto-restarted.</string>
+    <string name="title_dock_privacy_shield">Privacy shield on external display</string>
+    <string name="summary_dock_privacy_shield">Blank the external display while the phone is locked or another app, system prompt, or secure screen is in front of the dock controls. The stream stays connected and resumes when you return.</string>
 
     <!-- Artemis Dock controller chrome -->
     <string name="dock_status_default_host">Artemis Dock</string>
@@ -527,6 +529,10 @@
     <string name="dock_notification_channel">Dock streaming</string>
     <string name="dock_notification_title">Artemis Dock</string>
     <string name="dock_notification_text">Streaming to external display · Tap to open controls</string>
+    <string name="dock_notification_privacy_text">External display hidden for privacy · Tap to open controls</string>
+    <string name="dock_notification_reconnecting_text">Reconnecting external display · Tap to open controls</string>
+    <string name="dock_privacy_shield_message">Display hidden for privacy</string>
+    <string name="dock_display_paused_message">Display reconnecting…</string>
     <string name="dock_phone_status_message">Streaming to %1$s on the external display</string>
     <string name="dock_phone_status_hint">Open the dock from the ongoing notification to return to controls</string>
     <string name="title_top_center_display">Display in Top Center</string>

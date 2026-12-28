@@ -33,6 +33,7 @@ public class PreferenceConfiguration {
     public static final String CUSTOM_BITRATE_PREF_STRING = "edit_diy_bitrate";
     public static final String FULL_EXTERNAL_DISPLAY_PREF_STRING = "checkbox_enable_fullexdisplay";
     public static final String AUTO_CONNECT_ON_DISPLAY_PREF_STRING = "checkbox_dock_auto_connect";
+    public static final String DOCK_PRIVACY_SHIELD_PREF_STRING = "checkbox_dock_privacy_shield";
     // Configured bitrate for the full external display dock mode. Sunshine deducts FEC,
     // audio, and packet overhead, leaving roughly 31 Mbps of video at 40 Mbps configured.
     public static final int FULL_EXTERNAL_DEFAULT_BITRATE_KBPS = 40000;
@@ -306,6 +307,9 @@ public class PreferenceConfiguration {
 
     // Auto-connect to the last dock host/app when an external display is attached.
     public boolean autoConnectOnDisplay;
+
+    // Blank the external display while the controller/keyguard/secure UI is in front.
+    public boolean enableDockPrivacyShield;
 
     //串流画面顶部居中显示
     public boolean alignDisplayTopCenter;
@@ -981,6 +985,7 @@ private static int getFramePacingValue(Context context) {
 
         config.enableFullExDisplay=prefs.getBoolean(FULL_EXTERNAL_DISPLAY_PREF_STRING,true);
         config.autoConnectOnDisplay=prefs.getBoolean(AUTO_CONNECT_ON_DISPLAY_PREF_STRING,true);
+        config.enableDockPrivacyShield=prefs.getBoolean(DOCK_PRIVACY_SHIELD_PREF_STRING,true);
 
         config.alignDisplayTopCenter =prefs.getBoolean("checkbox_enable_view_top_center",false);
 

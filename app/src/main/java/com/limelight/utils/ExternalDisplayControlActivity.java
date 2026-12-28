@@ -109,6 +109,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     private PresentationState presentationState = PresentationState.IDLE;
     private Runnable dimScreenRunnable;
     private boolean controllerWindowFocused;
+    private boolean activityResumed;
     private float originalBrightness = -1f; // -1 = use system default
     private static final int INACTIVITY_TIMEOUT_MS = 10_000;
 
@@ -149,6 +150,32 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
 
     public static boolean isRemoteInputActive(boolean inputGrabbed, boolean windowFocused) {
         return inputGrabbed && windowFocused;
+    }
+
+    /**
+     * The dock controller is private (external display should be blanked) whenever the
+     * controller Activity is paused/stopped (another app or the lock screen is in front)
+     * or it is resumed but lost window focus to a system prompt, biometric dialog, or
+     * another window. Our own exit/menu dialogs are allowed while they hold focus.
+     */
+    public static boolean computeControllerPrivacyActive(boolean activityResumed,
+                                                         boolean windowFocused,
+                                                         boolean internalDialogVisible) {
+        return !activityResumed || (!windowFocused && !internalDialogVisible);
+    }
+
+    private boolean isInternalDialogVisible() {
+        return (exitDialog != null && exitDialog.isShowing())
+                || (gameMenu != null && gameMenu.isMenuOpen());
+    }
+
+    private void updateDockPrivacyState() {
+        Game game = Game.instance;
+        if (game == null) {
+            return;
+        }
+        game.setDockControllerPrivacyActive(computeControllerPrivacyActive(
+                activityResumed, controllerWindowFocused, isInternalDialogVisible()));
     }
 
     public static boolean shouldEndPresentationOnControllerDestroy(PresentationState state,
@@ -378,6 +405,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         DockTaskHelper.excludeOwnTaskFromRecents(this);
         prefConfig = PreferenceConfiguration.readPreferences(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        updateDockPrivacyState();
 
         if (!handleLaunchIntent(getIntent()) && !isGameInstanceAvailable()) {
             finish();
@@ -553,6 +581,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         if (presentationState == PresentationState.IDLE) {
             requestGameFocus();
         }
+        updateDockPrivacyState();
         return presentationState;
     }
 
@@ -618,6 +647,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         DockTaskHelper.excludeOwnTaskFromRecents(this);
         restoreBrightnessIfNeeded();
         activatePresentationControllerIfReady();
@@ -626,6 +656,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
             controllerWindowFocused = true;
             resetInactivityTimer();
         }
+        updateDockPrivacyState();
         if (!pendingGameLaunch && !isGameInstanceAvailable() && gameMenu != null) {
             finish();
         }
@@ -634,11 +665,13 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     @Override
     protected void onPause() {
         super.onPause();
+        activityResumed = false;
         controllerWindowFocused = false;
         if (dimScreenRunnable != null) {
             handler.removeCallbacks(dimScreenRunnable);
         }
         restoreBrightnessIfNeeded();
+        updateDockPrivacyState();
         if (!pendingGameLaunch && !isGameInstanceAvailable()) {
             finish();
         }
@@ -650,6 +683,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         if (shouldKeepPresentationOnControllerStop(presentationState)) {
             LimeLog.info("Presentation controller stopped; keeping presentation alive");
         }
+        updateDockPrivacyState();
     }
 
     @Override
@@ -658,6 +692,9 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         if (exitDialog != null && exitDialog.isShowing()) {
             exitDialog.dismiss();
         }
+        activityResumed = false;
+        controllerWindowFocused = false;
+        updateDockPrivacyState();
         boolean controllerFinishing = isFinishing();
         LimeLog.info("Presentation controller onDestroy state=" + presentationState
                 + " finishing=" + controllerFinishing
@@ -776,6 +813,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
             } else {
                 game.handleFocusChange(hasFocus);
             }
+            updateDockPrivacyState();
         } else if (shouldFinishWhenGameUnavailable(pendingGameLaunch, false)) {
             finish();
         }
@@ -951,6 +989,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         rootLayout.requestFocus();
         activatePresentationControllerIfReady();
         updateDockChrome();
+        updateDockPrivacyState();
     }
 
     private void buildDockChrome() {
@@ -1180,8 +1219,10 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
             if (exitDialog == dialog) {
                 exitDialog = null;
             }
+            updateDockPrivacyState();
         });
         exitDialog.show();
+        updateDockPrivacyState();
     }
 
     private boolean isFullKeyboardShowing() {
@@ -1287,6 +1328,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         game.setMetaKeyCaptureState(getComponentName(), true);
         game.onPresentationControllerActivated();
         updateDockChrome();
+        updateDockPrivacyState();
         LimeLog.info("Presentation controller state=" + presentationState
                 + " firstActivation=" + firstActivation
                 + " windowFocus=" + hasWindowFocus()
@@ -1364,6 +1406,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     public void showGameMenu() {
         if (gameMenu != null) {
             gameMenu.showMenu(null);
+            updateDockPrivacyState();
         }
     }
 

@@ -224,6 +224,13 @@
             android:summary="@string/summary_dock_auto_connect"
             android:title="@string/title_dock_auto_connect"
             app:iconSpaceReserved="false" />
+
+        <CheckBoxPreference
+            android:defaultValue="true"
+            android:key="checkbox_dock_privacy_shield"
+            android:summary="@string/summary_dock_privacy_shield"
+            android:title="@string/title_dock_privacy_shield"
+            app:iconSpaceReserved="false" />
     </PreferenceCategory>
 
     <PreferenceCategory
