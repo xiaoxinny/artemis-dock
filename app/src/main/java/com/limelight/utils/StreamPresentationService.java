@@ -36,6 +36,9 @@ public class StreamPresentationService extends Service implements GamePresentati
 
     private final LocalBinder binder = new LocalBinder();
     private GamePresentation gamePresentation;
+    private PerformanceOverlayPresentation performanceOverlayPresentation;
+    private Display presentationDisplay;
+    private PreferenceConfiguration presentationPrefConfig;
     private Surface availableSurface;
     private Runnable pendingSurfaceCallback;
     private PresentationStateListener presentationStateListener;
@@ -102,6 +105,8 @@ public class StreamPresentationService extends Service implements GamePresentati
         }
         Log.i(TAG, "Attaching GamePresentation to display id=" + displayId);
         PreferenceConfiguration prefConfig = PreferenceConfiguration.readPreferences(this);
+        presentationDisplay = targetDisplay;
+        presentationPrefConfig = prefConfig;
         GamePresentation presentation = new GamePresentation(
                 this,
                 targetDisplay,
@@ -165,6 +170,25 @@ public class StreamPresentationService extends Service implements GamePresentati
         }
     }
 
+    public void updatePerformanceOverlay(String text) {
+        if (presentationDisplay == null || presentationPrefConfig == null
+                || text == null || text.isEmpty()
+                || !presentationPrefConfig.enablePerfOverlay) {
+            return;
+        }
+        if (performanceOverlayPresentation == null) {
+            PerformanceOverlayPresentation overlay = new PerformanceOverlayPresentation(
+                    this, presentationDisplay, presentationPrefConfig);
+            overlay.setOverlayText(text);
+            if (!overlay.showSafely()) {
+                return;
+            }
+            performanceOverlayPresentation = overlay;
+        } else {
+            performanceOverlayPresentation.setOverlayText(text);
+        }
+    }
+
     private void failPresentation(String reason) {
         LimeLog.warning("StreamPresentationService failPresentation: " + reason);
         presentationFailureReason = reason;
@@ -178,6 +202,13 @@ public class StreamPresentationService extends Service implements GamePresentati
 
     @Override
     public void onDestroy() {
+        if (performanceOverlayPresentation != null) {
+            try {
+                performanceOverlayPresentation.dismiss();
+            } catch (RuntimeException ignored) {
+            }
+            performanceOverlayPresentation = null;
+        }
         if (gamePresentation != null) {
             try {
                 gamePresentation.dismiss();
@@ -185,6 +216,8 @@ public class StreamPresentationService extends Service implements GamePresentati
             }
             gamePresentation = null;
         }
+        presentationDisplay = null;
+        presentationPrefConfig = null;
         availableSurface = null;
         pendingSurfaceCallback = null;
         presentationStateListener = null;

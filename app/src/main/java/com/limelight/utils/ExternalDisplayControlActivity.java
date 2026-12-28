@@ -90,6 +90,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
     private GradientDrawable statusDotDrawable;
     private TextView softKeyboardButton;
     private TextView fullKeyboardButton;
+    private TextView performanceStatsView;
     private AlertDialog exitDialog;
 
     private static final int STATUS_COLOR_CONNECTING = 0xFFF5B942;
@@ -346,6 +347,25 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         if (instance != null) {
             instance.showGameMenu();
         }
+    }
+
+    public static void updateControllerPerformanceOverlay(String text) {
+        if (instance != null) {
+            instance.updatePerformanceOverlay(text);
+        }
+    }
+
+    private void updatePerformanceOverlay(String text) {
+        if (performanceStatsView == null) {
+            return;
+        }
+        if (prefConfig == null || !prefConfig.enablePerfOverlay
+                || text == null || text.isEmpty()) {
+            performanceStatsView.setVisibility(View.GONE);
+            return;
+        }
+        performanceStatsView.setText(text);
+        performanceStatsView.setVisibility(View.VISIBLE);
     }
 
     // --- Activity Lifecycle ---
@@ -948,6 +968,25 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         barParams.setMargins(dpToPx(10), dpToPx(10), dpToPx(10), 0);
         rootLayout.addView(topBar, barParams);
+
+        performanceStatsView = new TextView(this);
+        performanceStatsView.setTextColor(Color.WHITE);
+        performanceStatsView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        performanceStatsView.setTypeface(Typeface.MONOSPACE);
+        performanceStatsView.setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6));
+        GradientDrawable statsBackground = new GradientDrawable();
+        statsBackground.setColor(0x99000000);
+        statsBackground.setCornerRadius(dpToPx(6));
+        performanceStatsView.setBackground(statsBackground);
+        performanceStatsView.setVisibility(View.GONE);
+        performanceStatsView.setFocusable(false);
+        performanceStatsView.setClickable(false);
+        FrameLayout.LayoutParams statsParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        statsParams.setMargins(dpToPx(14), dpToPx(86), dpToPx(14), 0);
+        rootLayout.addView(performanceStatsView, statsParams);
 
         LinearLayout statusRow = new LinearLayout(this);
         statusRow.setOrientation(LinearLayout.HORIZONTAL);

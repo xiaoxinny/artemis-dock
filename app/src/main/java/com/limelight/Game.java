@@ -4657,6 +4657,12 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 }else{
                     performanceOverlayBig.setText(text);
                 }
+                if (inPresentationMode) {
+                    if (streamPresentationService != null) {
+                        streamPresentationService.updatePerformanceOverlay(text);
+                    }
+                    ExternalDisplayControlActivity.updateControllerPerformanceOverlay(text);
+                }
             }
         });
     }
