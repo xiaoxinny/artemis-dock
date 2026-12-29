@@ -253,8 +253,10 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
 
     /**
      * Called from Game.onResume() in Presentation mode. When the Game Activity is
-     * resumed while the dock controller is already active in the background, bring
-     * the controller back to the foreground instead of showing the blank Game host.
+     * resumed while the dock controller exists in the background (including while it
+     * is still launching the stream or waiting for focus), bring the controller back
+     * to the foreground instead of leaving the stream startup blocked on the
+     * controller privacy gate.
      */
     public static boolean reclaimControllerFromGame(Game game) {
         if (game == null || !game.isInPresentationMode()
@@ -275,7 +277,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         boolean requested = requestFocusToExternalDisplayControl(game);
         if (requested) {
             LimeLog.info(controllerExists
-                    ? "Returning to active dock controller from Game"
+                    ? "Returning to dock controller from Game state=" + state
                     : "Recreating dock controller from Game resume");
         }
         return requested;
@@ -295,9 +297,13 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
                                                          boolean gameFinishingOrDestroyed,
                                                          boolean controllerExists,
                                                          PresentationState state) {
+        // During startup the controller exists in LAUNCHING_GAME/WAITING_FOR_CONTROLLER_FOCUS
+        // while it is paused behind the newly launched Game activity. It must be brought
+        // back to the foreground so the privacy gate can open and the Presentation surface
+        // can be created for the stream to start.
         return inPresentationMode
                 && !gameFinishingOrDestroyed
-                && (!controllerExists || state == PresentationState.CONTROLLER_ACTIVE);
+                && (!controllerExists || state != PresentationState.ENDING);
     }
 
     public static void onGameInputGrabChanged(boolean grabbed) {

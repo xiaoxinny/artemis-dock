@@ -137,15 +137,18 @@ public class ExternalDisplayControlActivityLifecycleTest {
     }
 
     @Test
-    public void gameResumeRecreatesControllerWhenSystemDestroyedIt() {
+    public void gameResumeReclaimsControllerDuringStartupAndRecreatesWhenDestroyed() {
         assertTrue(ExternalDisplayControlActivity.shouldLaunchControllerFromGame(
                 true, false, false, PresentationState.IDLE));
         assertTrue(ExternalDisplayControlActivity.shouldLaunchControllerFromGame(
                 true, false, true, PresentationState.CONTROLLER_ACTIVE));
-        assertFalse(ExternalDisplayControlActivity.shouldLaunchControllerFromGame(
+        // Startup handshake: the controller is briefly behind Game while launching.
+        assertTrue(ExternalDisplayControlActivity.shouldLaunchControllerFromGame(
                 true, false, true, PresentationState.LAUNCHING_GAME));
-        assertFalse(ExternalDisplayControlActivity.shouldLaunchControllerFromGame(
+        assertTrue(ExternalDisplayControlActivity.shouldLaunchControllerFromGame(
                 true, false, true, PresentationState.WAITING_FOR_CONTROLLER_FOCUS));
+        assertTrue(ExternalDisplayControlActivity.shouldLaunchControllerFromGame(
+                true, false, true, PresentationState.IDLE));
         assertFalse(ExternalDisplayControlActivity.shouldLaunchControllerFromGame(
                 true, false, true, PresentationState.ENDING));
         assertFalse(ExternalDisplayControlActivity.shouldLaunchControllerFromGame(
