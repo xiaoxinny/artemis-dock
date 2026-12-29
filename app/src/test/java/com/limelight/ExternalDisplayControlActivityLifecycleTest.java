@@ -130,9 +130,9 @@ public class ExternalDisplayControlActivityLifecycleTest {
                 PresentationState.ENDING, false, false, true));
         assertFalse(ExternalDisplayControlActivity.shouldEndPresentationOnControllerTeardown(
                 PresentationState.IDLE, false, false, true));
-        assertTrue(ExternalDisplayControlActivity.shouldEndPresentationOnControllerTeardown(
+        assertFalse(ExternalDisplayControlActivity.shouldEndPresentationOnControllerTeardown(
                 PresentationState.CONTROLLER_ACTIVE, false, false, true));
-        assertTrue(ExternalDisplayControlActivity.shouldEndPresentationOnControllerTeardown(
+        assertFalse(ExternalDisplayControlActivity.shouldEndPresentationOnControllerTeardown(
                 PresentationState.LAUNCHING_GAME, false, false, true));
     }
 

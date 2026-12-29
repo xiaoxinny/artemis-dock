@@ -1122,13 +1122,26 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         externalDisplayListener = new DisplayManager.DisplayListener() {
             @Override
             public void onDisplayAdded(int displayId) {
-                if (displayId == externalDisplayId) {
+                if (inPresentationMode) {
+                    notifyPresentationDisplayAvailability("added:" + displayId);
+                } else if (displayId == externalDisplayId) {
                     handleExternalDisplayAvailable("added");
                 }
             }
 
             @Override
             public void onDisplayRemoved(int displayId) {
+                if (inPresentationMode) {
+                    // ColorOS may temporarily replace the Presentation display with a
+                    // mirrored/secure display while an app prompt, lock screen, or
+                    // authenticator is in front. Never tear down the stream here; the
+                    // presentation service keeps the session alive and re-adopts any
+                    // external display that appears.
+                    LimeLog.info("Display removed id=" + displayId
+                            + "; keeping dock session alive in presentation mode");
+                    notifyPresentationDisplayAvailability("removed:" + displayId);
+                    return;
+                }
                 if (displayId == externalDisplayId || getSecondaryDisplay(getBaseContext()) == null) {
                     scheduleExternalDisplayRemovalCheck(displayId);
                 }
@@ -1136,12 +1149,26 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
             @Override
             public void onDisplayChanged(int displayId) {
-                if (displayId == externalDisplayId) {
+                if (inPresentationMode) {
+                    if (displayId != Display.DEFAULT_DISPLAY) {
+                        notifyPresentationDisplayAvailability("changed:" + displayId);
+                    }
+                } else if (displayId == externalDisplayId) {
                     handleExternalDisplayAvailable("changed");
                 }
             }
         };
         displayManager.registerDisplayListener(externalDisplayListener, null);
+    }
+
+    private void notifyPresentationDisplayAvailability(String reason) {
+        if (!inPresentationMode) {
+            return;
+        }
+        LimeLog.info("Presentation display availability changed reason=" + reason);
+        if (streamPresentationService != null) {
+            streamPresentationService.onDisplayAvailabilityChanged();
+        }
     }
 
     private void handleExternalDisplayAvailable(String reason) {
@@ -1180,16 +1207,13 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 }
                 return;
             }
-            ServerHelper.clearDockLaunchGuard(getBaseContext());
             if (inPresentationMode) {
-                endExternalPresentationSession(
-                        ExternalDisplayControlActivity.PresentationEndReason.DISPLAY_REMOVED,
-                        "External display removed id=" + removedDisplayId);
+                notifyPresentationDisplayAvailability("direct-removal-check:" + removedDisplayId);
+                return;
             }
-            else {
-                handleDisplayRemoved();
-                finish();
-            }
+            ServerHelper.clearDockLaunchGuard(getBaseContext());
+            handleDisplayRemoved();
+            finish();
         };
         timerHandler.postDelayed(pendingExternalDisplayRemovalCheck, EXTERNAL_DISPLAY_REMOVAL_VERIFY_MS);
     }
@@ -1713,7 +1737,11 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                                                              boolean controllerSessionAlive,
                                                              boolean finishing,
                                                              boolean changingConfigurations) {
-        return onExternalDisplay && hasPresentation && controllerSessionAlive && !finishing;
+        // The headless stream host must survive even when the controller Activity
+        // is absent or destroyed by the OS (for example while a secure prompt or
+        // another app temporarily takes the foreground). Only an explicit session
+        // end / finishing transition stops the stream.
+        return onExternalDisplay && hasPresentation && !finishing;
     }
 
     static boolean shouldForwardPresentationControllerFocus(boolean inPresentationMode,
@@ -2172,12 +2200,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             presentationServiceConnection = null;
             streamPresentationService = null;
         }
-        if (inPresentationMode) {
-            try {
-                stopService(new Intent(this, StreamPresentationService.class));
-            } catch (RuntimeException ignored) {
-            }
-        }
+        // Do not stop StreamPresentationService unconditionally here. Explicit
+        // session-ending paths stop it themselves; if the OS destroys the headless
+        // host Activity during an app switch or secure prompt, the foreground
+        // service must keep the stream/presentation alive and recoverable.
 
         if (controllerHandler != null) {
             controllerHandler.destroy();

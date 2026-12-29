@@ -37,8 +37,8 @@ public class ExternalPresentationLifecycleTest {
     }
 
     @Test
-    public void externalPresentationStopsWhenControllerIsNotForeground() {
-        assertFalse(Game.shouldKeepExternalPresentationAliveOnStop(
+    public void externalPresentationStaysAliveWhenControllerIsNotForeground() {
+        assertTrue(Game.shouldKeepExternalPresentationAliveOnStop(
                 true,
                 true,
                 false,

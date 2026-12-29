@@ -79,27 +79,28 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
      * a usable surface. If the display surface disappeared mid-frame, drop the buffer
      * instead of rendering to a dead surface.
      */
-    private void renderOutputBuffer(int bufferIndex, long frameTimeNanos) {
+    private boolean renderOutputBuffer(int bufferIndex, long frameTimeNanos) {
         if (!canRenderOutput()) {
             releaseOutputBufferDropped(bufferIndex);
-            return;
+            return false;
         }
         try {
             videoDecoder.releaseOutputBuffer(bufferIndex, frameTimeNanos);
+            return true;
         } catch (IllegalStateException | IllegalArgumentException e) {
             if (renderSurfaceLost || !renderSurfaceUsable) {
                 releaseOutputBufferDropped(bufferIndex);
-            } else {
-                throw e;
+                return false;
             }
+            throw e;
         }
     }
 
     // Helper: release with low-latency policy (immediate only when very near to now)
-    private void releaseWithPolicy(int bufferIndex, long frameTimeNanos) {
+    private boolean releaseWithPolicy(int bufferIndex, long frameTimeNanos) {
         if (!canRenderOutput()) {
             releaseOutputBufferDropped(bufferIndex);
-            return;
+            return false;
         }
         try {
             long now = System.nanoTime();
@@ -109,9 +110,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             } else {
                 videoDecoder.releaseOutputBuffer(bufferIndex, frameTimeNanos);
             }
+            return true;
         } catch (Throwable t) {
             // Drop the frame rather than retrying an immediate render to a lost surface.
             releaseOutputBufferDropped(bufferIndex);
+            return false;
         }
     }
     private int getOutputDequeueTimeoutUs(){ return preferLowerDelays ? Math.max(250, preferLowerDelaysTimeoutUs) : preferLowerDelaysTimeoutUs; }
@@ -1275,28 +1278,33 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             Integer nextOutputBuffer = outputBufferQueue.poll();
             if (nextOutputBuffer != null) {
                 try {
+                    boolean rendered = false;
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                         if (preferLowerDelays) {
                             // ULL: present at next VSYNC (no scheduling)
-                            releaseWithPolicy(nextOutputBuffer, System.nanoTime());} else {
+                            rendered = releaseWithPolicy(nextOutputBuffer, System.nanoTime());
+                        } else {
                             // Smooth/Balanced: keep timestamp scheduling
-                            renderOutputBuffer(nextOutputBuffer, frameTimeNanos);
+                            rendered = renderOutputBuffer(nextOutputBuffer, frameTimeNanos);
                         }
-
-                    }
-                    else {
+                    } else {
                         if (android.os.Build.VERSION.SDK_INT >= 21) {
                             long __ts = System.nanoTime();
-                            releaseWithPolicy(nextOutputBuffer, System.nanoTime());} else {
+                            rendered = releaseWithPolicy(nextOutputBuffer, System.nanoTime());
+                        } else {
                             if (android.os.Build.VERSION.SDK_INT >= 21) {
                                 long __ts = System.nanoTime();
-                                releaseWithPolicy(nextOutputBuffer, frameTimeNanos);} else {
-                                releaseWithPolicy(nextOutputBuffer, frameTimeNanos);}
+                                rendered = releaseWithPolicy(nextOutputBuffer, frameTimeNanos);
+                            } else {
+                                rendered = releaseWithPolicy(nextOutputBuffer, frameTimeNanos);
+                            }
                         }
                     }
 
-                    lastRenderedFrameTimeNanos = frameTimeNanos;
-                    activeWindowVideoStats.totalFramesRendered++;
+                    if (rendered) {
+                        lastRenderedFrameTimeNanos = frameTimeNanos;
+                        activeWindowVideoStats.totalFramesRendered++;
+                    }
                 } catch (IllegalStateException e) {
                     releaseOutputBufferDropped(nextOutputBuffer);
                     if (!renderSurfaceLost && renderSurfaceUsable) {
@@ -1412,9 +1420,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
                             if (__last >= 0) {
                                 long __nowNs = System.nanoTime();
-                                if (android.os.Build.VERSION.SDK_INT >= 21) {
-                                    releaseWithPolicy(__last, System.nanoTime());} else {
-                                    releaseWithPolicy(__last, System.nanoTime());}
+                                boolean __rendered = releaseWithPolicy(__last, __nowNs);
+                                if (__rendered) {
+                                    activeWindowVideoStats.totalFramesRendered++;
+                                }
 
                                 // Update decode->present EWMA and decode stats if we have a valid PTS
                                 if (__lastPtsUs >= 0) {
@@ -1492,7 +1501,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                         if (frameAgeNs >= dropThresholdSmoothNs) {
                                             if (preferLowerDelays) {
                                                 // ULL: present at next VSYNC (no scheduling)
-                                                releaseWithPolicy(lastIndex, System.nanoTime());} else {
+                                                if (releaseWithPolicy(lastIndex, System.nanoTime())) {
+                                                    activeWindowVideoStats.totalFramesRendered++;
+                                                }
+                                            } else {
                                                 // Smooth/Balanced: keep timestamp scheduling
                                                 videoDecoder.releaseOutputBuffer(lastIndex, /* render */ false);
                                             }
@@ -1503,11 +1515,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                             continue;
                                         }
 
+                                        boolean rendered;
                                         if (preferLowerDelays) {
                                             // ULL: present at next VSYNC (no scheduling)
-                                            releaseWithPolicy(lastIndex, System.nanoTime());} else {
+                                            rendered = releaseWithPolicy(lastIndex, System.nanoTime());
+                                        } else {
                                             // Smooth/Balanced: keep timestamp scheduling
-                                            renderOutputBuffer(lastIndex, nowNs);
+                                            rendered = renderOutputBuffer(lastIndex, nowNs);
+                                        }
+                                        if (rendered) {
+                                            activeWindowVideoStats.totalFramesRendered++;
                                         }
 
                                         lastPresentNs = nowNs;
@@ -1520,10 +1537,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     } else {
                                         if (android.os.Build.VERSION.SDK_INT >= 21) {
                                             long __ts = System.nanoTime();
-                                            releaseWithPolicy(lastIndex, System.nanoTime());} else {
+                                            if (releaseWithPolicy(lastIndex, System.nanoTime())) {
+                                                activeWindowVideoStats.totalFramesRendered++;
+                                            }
+                                        } else {
                                             if (android.os.Build.VERSION.SDK_INT >= 21) {
                                                 long __ts = System.nanoTime();
-                                                releaseWithPolicy(lastIndex, System.nanoTime());} else {
+                                                if (releaseWithPolicy(lastIndex, System.nanoTime())) {
+                                                    activeWindowVideoStats.totalFramesRendered++;
+                                                }
+                                            } else {
                                                 videoDecoder.releaseOutputBuffer(lastIndex, false);
                                             }
                                         }
@@ -1565,7 +1588,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                         if (shouldDrop) {
                                             if (preferLowerDelays) {
                                                 // ULL: present at next VSYNC (no scheduling)
-                                                releaseWithPolicy(lastIndex, System.nanoTime());} else {
+                                                if (releaseWithPolicy(lastIndex, System.nanoTime())) {
+                                                    activeWindowVideoStats.totalFramesRendered++;
+                                                }
+                                            } else {
                                                 // Smooth/Balanced: keep timestamp scheduling
                                                 videoDecoder.releaseOutputBuffer(lastIndex, /* render */ false);
                                             }
@@ -1576,11 +1602,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                             continue; // niente stats sui frame droppati
                                         }
 
+                                        boolean rendered;
                                         if (preferLowerDelays) {
                                             // ULL: present at next VSYNC (no scheduling)
-                                            releaseWithPolicy(lastIndex, System.nanoTime());} else {
+                                            rendered = releaseWithPolicy(lastIndex, System.nanoTime());
+                                        } else {
                                             // Smooth/Balanced: keep timestamp scheduling
-                                            renderOutputBuffer(lastIndex, nowNs);
+                                            rendered = renderOutputBuffer(lastIndex, nowNs);
+                                        }
+                                        if (rendered) {
+                                            activeWindowVideoStats.totalFramesRendered++;
                                         }
 
                                         lastPresentNs = nowNs;
@@ -1594,10 +1625,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     } else {
                                         if (android.os.Build.VERSION.SDK_INT >= 21) {
                                             long __ts = System.nanoTime();
-                                            releaseWithPolicy(lastIndex, System.nanoTime());} else {
+                                            if (releaseWithPolicy(lastIndex, System.nanoTime())) {
+                                                activeWindowVideoStats.totalFramesRendered++;
+                                            }
+                                        } else {
                                             if (android.os.Build.VERSION.SDK_INT >= 21) {
                                                 long __ts = System.nanoTime();
-                                                releaseWithPolicy(lastIndex, System.nanoTime());} else {
+                                                if (releaseWithPolicy(lastIndex, System.nanoTime())) {
+                                                    activeWindowVideoStats.totalFramesRendered++;
+                                                }
+                                            } else {
                                                 videoDecoder.releaseOutputBuffer(lastIndex, false);
                                             }
                                         }
@@ -1608,7 +1645,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     }
                                 }
 
-                                activeWindowVideoStats.totalFramesRendered++;
+
                             }
                             else {
                                 // For balanced frame pacing case, the Choreographer callback will handle rendering.

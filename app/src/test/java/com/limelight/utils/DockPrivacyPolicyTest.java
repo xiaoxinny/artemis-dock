@@ -60,11 +60,11 @@ public class DockPrivacyPolicyTest {
     }
 
     @Test
-    public void shieldShownForPrivacyOrMissingSurfaceOrPresentation() {
-        assertTrue(StreamPresentationService.shouldShowPrivacyShield(true, true, true));
-        assertTrue(StreamPresentationService.shouldShowPrivacyShield(false, false, true));
-        assertTrue(StreamPresentationService.shouldShowPrivacyShield(false, true, false));
-        assertFalse(StreamPresentationService.shouldShowPrivacyShield(false, true, true));
+    public void embeddedShieldShownForPrivacyOrMissingSurface() {
+        assertTrue(StreamPresentationService.shouldShowEmbeddedShield(true, true));
+        assertTrue(StreamPresentationService.shouldShowEmbeddedShield(true, false));
+        assertTrue(StreamPresentationService.shouldShowEmbeddedShield(false, false));
+        assertFalse(StreamPresentationService.shouldShowEmbeddedShield(false, true));
     }
 
     @Test

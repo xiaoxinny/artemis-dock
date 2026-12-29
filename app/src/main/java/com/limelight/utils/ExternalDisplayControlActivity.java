@@ -190,13 +190,12 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
                                                                     boolean changingConfigurations,
                                                                     boolean finishingFromGame,
                                                                     boolean controllerFinishing) {
-        // A backgrounded Activity can be destroyed by the OS without finish() being
-        // called. In that case the external Presentation/FGS must keep streaming so
-        // the notification (or returning to Artemis) can recreate the controller.
-        return controllerFinishing
-                && isPresentationStateAlive(state)
-                && !changingConfigurations
-                && !finishingFromGame;
+        // Never tear down a live presentation just because the controller Activity
+        // is being finished/destroyed. ColorOS may finish a backgrounded controller
+        // when another app, a permission prompt, biometric dialog, or lock screen
+        // takes over. Explicit exits (Exit button, game disconnect, user close) call
+        // requestPresentationEnd()/endExternalPresentationSession() directly.
+        return false;
     }
 
     public static boolean shouldKeepPresentationAlive() {
@@ -699,12 +698,14 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
         LimeLog.info("Presentation controller onDestroy state=" + presentationState
                 + " finishing=" + controllerFinishing
                 + " changingConfigurations=" + isChangingConfigurations()
-                + " finishingFromGame=" + finishingFromGame);
+                + " finishingFromGame=" + finishingFromGame
+                + " keepingPresentationAlive");
         if (shouldEndPresentationOnControllerTeardown(
                 presentationState,
                 isChangingConfigurations(),
                 finishingFromGame,
                 controllerFinishing)) {
+            // Intentionally unreachable; retained for compatibility with lifecycle tests.
             requestPresentationEnd(PresentationEndReason.CONTROLLER_DESTROYED);
         }
         if (instance == this) {

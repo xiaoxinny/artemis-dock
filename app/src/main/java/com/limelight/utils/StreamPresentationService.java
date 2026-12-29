@@ -34,6 +34,7 @@ public class StreamPresentationService extends Service {
     private static final String CHANNEL_ID = "stream_presentation_channel";
     private static final int NOTIFICATION_ID = 2;
     private static final long SURFACE_TIMEOUT_MS = 1200;
+    private static final long DISPLAY_EVALUATION_DEBOUNCE_MS = 150;
 
     public static final String EXTRA_DISPLAY_ID = "displayId";
     public static final String EXTRA_DISPLAY_MODE_ID = "displayModeId";
@@ -49,7 +50,6 @@ public class StreamPresentationService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private GamePresentation gamePresentation;
     private PerformanceOverlayPresentation performanceOverlayPresentation;
-    private PrivacyShieldPresentation privacyShieldPresentation;
     private Display presentationDisplay;
     private PreferenceConfiguration presentationPrefConfig;
     private Surface availableSurface;
@@ -61,8 +61,9 @@ public class StreamPresentationService extends Service {
     private String lastNotificationText;
     private PendingIntent notificationPendingIntent;
 
+    private int requestedDisplayId = Display.INVALID_DISPLAY;
+    private int requestedDisplayModeId;
     private int targetDisplayId = Display.INVALID_DISPLAY;
-    private int preferredDisplayModeId;
     private boolean presentationAttached;
     private boolean destroyed;
     private boolean controllerPrivacyActive = true;
@@ -74,6 +75,8 @@ public class StreamPresentationService extends Service {
     private BroadcastReceiver screenStateReceiver;
     private Runnable presentationRecoveryRunnable;
     private Runnable surfaceTimeoutRunnable;
+    private Runnable displayEvaluationRunnable;
+    private String pendingDisplayEvaluationReason;
     private int recoveryAttempts;
 
     public class LocalBinder extends Binder {
@@ -95,13 +98,13 @@ public class StreamPresentationService extends Service {
     }
 
     /**
-     * Pure policy helper for unit tests: the opaque shield also covers transitions
-     * while the video presentation/surface is being recreated.
+     * Pure policy helper for unit tests: the built-in presentation shield is needed
+     * when privacy is active, and also while the video surface is being recreated
+     * with privacy inactive so no intermediate mirrored frame can flash through.
      */
-    public static boolean shouldShowPrivacyShield(boolean privacyActive,
-                                                  boolean surfaceAvailable,
-                                                  boolean presentationShowing) {
-        return privacyActive || !surfaceAvailable || !presentationShowing;
+    public static boolean shouldShowEmbeddedShield(boolean privacyActive,
+                                                   boolean surfaceAvailable) {
+        return privacyActive || !surfaceAvailable;
     }
 
     static long recoveryBackoffMs(int attempts) {
@@ -160,8 +163,9 @@ public class StreamPresentationService extends Service {
         if (gamePresentation != null || presentationAttached) {
             return;
         }
-        this.targetDisplayId = displayId;
-        this.preferredDisplayModeId = preferredDisplayModeId;
+        requestedDisplayId = displayId;
+        requestedDisplayModeId = preferredDisplayModeId;
+        targetDisplayId = displayId;
         if (displayManager == null) {
             displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
         }
@@ -174,13 +178,29 @@ public class StreamPresentationService extends Service {
             failPresentation("Display id=" + displayId + " not found");
             return;
         }
-        Log.i(TAG, "Attaching GamePresentation to display id=" + displayId);
+        Log.i(TAG, "Attaching GamePresentation to display id=" + displayId
+                + " mode=" + preferredDisplayModeId);
         PreferenceConfiguration prefConfig = PreferenceConfiguration.readPreferences(this);
         if (prefConfig == null) {
             prefConfig = new PreferenceConfiguration();
         }
         presentationDisplay = targetDisplay;
         presentationPrefConfig = prefConfig;
+
+        // Set the shield state before the first frame of the Presentation is created.
+        boolean shieldEnabled = prefConfig.enableDockPrivacyShield;
+        boolean desiredPrivacy = computeCurrentPrivacyDesired(shieldEnabled);
+        boolean previousPrivacy = privacyActive;
+        privacyActive = desiredPrivacy;
+        if (desiredPrivacy != previousPrivacy) {
+            Log.i(TAG, "Initial external display privacy=" + desiredPrivacy
+                    + " controllerPrivacy=" + controllerPrivacyActive);
+            // No listener is normally attached yet, but notify one if bind happened first.
+            if (presentationStateListener != null) {
+                presentationStateListener.onPresentationPrivacyChanged(privacyActive);
+            }
+        }
+
         if (!createAndShowPresentation(targetDisplay, prefConfig, preferredDisplayModeId)) {
             String detail = lastPresentationShowFailure;
             failPresentation("Cannot show Presentation on display id=" + displayId
@@ -188,7 +208,11 @@ public class StreamPresentationService extends Service {
             return;
         }
         presentationAttached = true;
-        LimeLog.info("StreamPresentationService attached Presentation to display id=" + displayId);
+        LimeLog.info("StreamPresentationService attached Presentation to display id=" + displayId
+                + " privacy=" + privacyActive);
+        if (!privacyActive) {
+            scheduleSurfaceTimeout();
+        }
         refreshPrivacyState("attached");
     }
 
@@ -219,11 +243,20 @@ public class StreamPresentationService extends Service {
                         }
                         handleSurfaceDestroyed();
                     }
+
+                    @Override
+                    public void onPresentationStopped() {
+                        if (holder[0] == null || holder[0] != gamePresentation) {
+                            return;
+                        }
+                        handlePresentationStopped();
+                    }
                 },
                 prefConfig,
                 displayModeId);
         holder[0] = presentation;
         gamePresentation = presentation;
+        presentation.setPrivacyMode(privacyActive);
         if (!presentation.showSafely()) {
             lastPresentationShowFailure = presentation.getLastShowFailure();
             if (gamePresentation == presentation) {
@@ -240,14 +273,14 @@ public class StreamPresentationService extends Service {
     }
 
     private void handleSurfaceAvailable(Surface surface) {
-        if (surface == null || !surface.isValid()) {
+        if (destroyed || surface == null || !surface.isValid()) {
             return;
         }
         availableSurface = surface;
         cancelSurfaceTimeout();
         cancelPresentationRecovery();
         recoveryAttempts = 0;
-        Log.i(TAG, "Service: Presentation surface available");
+        Log.i(TAG, "Service: Presentation surface available privacy=" + privacyActive);
         if (presentationStateListener != null) {
             presentationStateListener.onPresentationSurfaceAvailable(surface);
         }
@@ -260,14 +293,50 @@ public class StreamPresentationService extends Service {
     }
 
     private void handleSurfaceDestroyed() {
+        if (destroyed) {
+            return;
+        }
         boolean hadSurface = availableSurface != null;
         availableSurface = null;
         cancelSurfaceTimeout();
-        Log.i(TAG, "Service: Presentation surface destroyed (keeping session alive)");
+        Log.i(TAG, "Service: Presentation surface destroyed (keeping session alive) privacy=" + privacyActive);
         if (hadSurface && presentationStateListener != null) {
             presentationStateListener.onPresentationSurfaceDestroyed();
         }
         refreshPrivacyState("surface-destroyed");
+        if (privacyActive) {
+            // Expected while the built-in shield hides the StreamContainer.
+            // If the shield presentation itself is gone, recovery will recreate it.
+            if (!isPresentationShowing()) {
+                schedulePresentationRecovery(200);
+            }
+        } else {
+            // The same Presentation keeps its built-in paused shield while the
+            // SurfaceView is recreated. Recovery only happens if it never returns.
+            scheduleSurfaceTimeout();
+        }
+    }
+
+    private void handlePresentationStopped() {
+        if (destroyed) {
+            return;
+        }
+        Log.w(TAG, "GamePresentation stopped by system; keeping dock session alive");
+        boolean hadSurface = availableSurface != null;
+        GamePresentation oldPresentation = gamePresentation;
+        gamePresentation = null;
+        availableSurface = null;
+        cancelSurfaceTimeout();
+        if (oldPresentation != null) {
+            try {
+                oldPresentation.dismiss();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (hadSurface && presentationStateListener != null) {
+            presentationStateListener.onPresentationSurfaceDestroyed();
+        }
+        refreshPrivacyState("presentation-stopped");
         schedulePresentationRecovery(200);
     }
 
@@ -275,7 +344,10 @@ public class StreamPresentationService extends Service {
         if (destroyed || !presentationAttached) {
             return;
         }
-        if (hasUsableSurface()) {
+        if (privacyActive && isPresentationShowing()) {
+            return;
+        }
+        if (!privacyActive && hasUsableSurface()) {
             return;
         }
         if (presentationRecoveryRunnable != null) {
@@ -296,10 +368,13 @@ public class StreamPresentationService extends Service {
     }
 
     private void scheduleSurfaceTimeout() {
+        if (privacyActive) {
+            return;
+        }
         cancelSurfaceTimeout();
         surfaceTimeoutRunnable = () -> {
             surfaceTimeoutRunnable = null;
-            if (destroyed || !presentationAttached) {
+            if (destroyed || !presentationAttached || privacyActive) {
                 return;
             }
             if (hasUsableSurface()) {
@@ -319,77 +394,241 @@ public class StreamPresentationService extends Service {
         }
     }
 
-    private void attemptPresentationRecovery() {
-        if (destroyed || !presentationAttached) {
-            return;
-        }
-        if (hasUsableSurface()) {
-            refreshPrivacyState("recovery-noop");
-            return;
-        }
-        Display display = displayManager != null
-                ? displayManager.getDisplay(targetDisplayId) : null;
-        if (display == null) {
-            recoveryAttempts++;
-            Log.i(TAG, "Presentation recovery waiting for display id=" + targetDisplayId);
-            schedulePresentationRecovery(recoveryBackoffMs(recoveryAttempts));
-            refreshPrivacyState("recovery-no-display");
-            return;
-        }
-        presentationDisplay = display;
-        cancelSurfaceTimeout();
-
+    private void dismissGamePresentationSafely(boolean notifySurfaceLost) {
+        GamePresentation oldPresentation = gamePresentation;
+        gamePresentation = null;
         boolean hadSurface = availableSurface != null;
-        if (gamePresentation != null) {
-            GamePresentation oldPresentation = gamePresentation;
-            gamePresentation = null;
+        availableSurface = null;
+        cancelSurfaceTimeout();
+        if (oldPresentation != null) {
             try {
                 oldPresentation.dismiss();
             } catch (RuntimeException ignored) {
             }
         }
-        availableSurface = null;
-        if (hadSurface && presentationStateListener != null) {
+        if (notifySurfaceLost && hadSurface && presentationStateListener != null) {
             presentationStateListener.onPresentationSurfaceDestroyed();
         }
+    }
 
-        Log.i(TAG, "Recreating GamePresentation on display id=" + targetDisplayId
-                + " attempt=" + (recoveryAttempts + 1));
-        PreferenceConfiguration prefConfig = presentationPrefConfig;
-        if (prefConfig == null) {
-            prefConfig = new PreferenceConfiguration();
-            presentationPrefConfig = prefConfig;
+    private boolean isExternalDisplay(Display display) {
+        return display != null && display.getDisplayId() != Display.DEFAULT_DISPLAY;
+    }
+
+    private Display findBestExternalDisplay() {
+        if (displayManager == null) {
+            return null;
         }
-        if (!createAndShowPresentation(display, prefConfig, preferredDisplayModeId)) {
+        // Prefer the display currently hosting our Presentation so brief display
+        // list churn does not move the window between two valid displays.
+        if (gamePresentation != null && presentationDisplay != null) {
+            Display current = displayManager.getDisplay(presentationDisplay.getDisplayId());
+            if (isExternalDisplay(current)) {
+                return current;
+            }
+        }
+        if (targetDisplayId != Display.INVALID_DISPLAY
+                && targetDisplayId != Display.DEFAULT_DISPLAY) {
+            Display target = displayManager.getDisplay(targetDisplayId);
+            if (isExternalDisplay(target)) {
+                return target;
+            }
+        }
+        Display fallback = null;
+        try {
+            Display[] presentationDisplays =
+                    displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+            if (presentationDisplays != null) {
+                for (Display display : presentationDisplays) {
+                    if (!isExternalDisplay(display)) {
+                        continue;
+                    }
+                    if (display.getState() == Display.STATE_ON) {
+                        return display;
+                    }
+                    if (fallback == null) {
+                        fallback = display;
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        if (fallback != null) {
+            return fallback;
+        }
+        Display best = null;
+        int bestScore = -1;
+        try {
+            Display[] displays = displayManager.getDisplays();
+            if (displays != null) {
+                for (Display display : displays) {
+                    if (!isExternalDisplay(display)) {
+                        continue;
+                    }
+                    int score = 0;
+                    boolean isPresentation =
+                            (display.getFlags() & Display.FLAG_PRESENTATION) != 0;
+                    boolean isOn = display.getState() == Display.STATE_ON;
+                    if (isPresentation) score += 2;
+                    if (isOn) score += 1;
+                    if (score > bestScore) {
+                        best = display;
+                        bestScore = score;
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return best;
+    }
+
+    private String describeDisplay(Display display) {
+        if (display == null) {
+            return "none";
+        }
+        return "id=" + display.getDisplayId()
+                + " state=" + display.getState()
+                + " flags=0x" + Integer.toHexString(display.getFlags());
+    }
+
+    private void scheduleDisplayEvaluation(String reason) {
+        if (destroyed || !presentationAttached) {
+            return;
+        }
+        pendingDisplayEvaluationReason = reason;
+        if (displayEvaluationRunnable != null) {
+            mainHandler.removeCallbacks(displayEvaluationRunnable);
+        }
+        displayEvaluationRunnable = () -> {
+            displayEvaluationRunnable = null;
+            String currentReason = pendingDisplayEvaluationReason;
+            pendingDisplayEvaluationReason = null;
+            evaluateDisplays(currentReason != null ? currentReason : "display-event");
+        };
+        mainHandler.postDelayed(displayEvaluationRunnable, DISPLAY_EVALUATION_DEBOUNCE_MS);
+    }
+
+    private void evaluateDisplays(String reason) {
+        if (destroyed || !presentationAttached) {
+            return;
+        }
+        Display candidate = findBestExternalDisplay();
+        Display current = gamePresentation != null ? presentationDisplay : null;
+        boolean sameDisplay = candidate != null && gamePresentation != null
+                && gamePresentation.isShowing() && current != null
+                && candidate.getDisplayId() == current.getDisplayId();
+        Log.i(TAG, "Display evaluation reason=" + reason
+                + " candidate=" + describeDisplay(candidate)
+                + " current=" + describeDisplay(current)
+                + " privacy=" + privacyActive
+                + " presenting=" + isPresentationShowing()
+                + " surface=" + (availableSurface != null && availableSurface.isValid()));
+        if (candidate == null) {
+            if (gamePresentation != null) {
+                Log.w(TAG, "No external display available; hiding Presentation but keeping session alive");
+                cancelPresentationRecovery();
+                dismissGamePresentationSafely(true);
+            }
+            cancelSurfaceTimeout();
+            refreshPrivacyState("no-display");
             recoveryAttempts++;
-            Log.w(TAG, "Presentation recovery show failed: " + lastPresentationShowFailure);
-            refreshPrivacyState("recovery-show-failed");
             schedulePresentationRecovery(recoveryBackoffMs(recoveryAttempts));
             return;
         }
-        Log.i(TAG, "Presentation recreated on display id=" + targetDisplayId);
-        // New Presentation windows appear above older overlay windows. Recreate the
-        // layers after the presentation so the privacy shield stays on top.
-        dismissPrivacyShieldInternal();
-        dismissPerformanceOverlayInternal();
-        applyPresentationLayers("presentation-recreated");
-        scheduleSurfaceTimeout();
+        if (sameDisplay) {
+            presentationDisplay = candidate;
+            if (privacyActive) {
+                cancelSurfaceTimeout();
+                cancelPresentationRecovery();
+            } else if (!hasUsableSurface() && surfaceTimeoutRunnable == null) {
+                scheduleSurfaceTimeout();
+            }
+            refreshPrivacyState("display-stable");
+            return;
+        }
+        adoptDisplayAndCreate(candidate, reason);
+    }
+
+    private PreferenceConfiguration getOrCreatePrefConfig() {
+        if (presentationPrefConfig == null) {
+            presentationPrefConfig = PreferenceConfiguration.readPreferences(this);
+            if (presentationPrefConfig == null) {
+                presentationPrefConfig = new PreferenceConfiguration();
+            }
+        }
+        return presentationPrefConfig;
+    }
+
+    private void adoptDisplayAndCreate(Display display, String reason) {
+        int displayId = display.getDisplayId();
+        Log.i(TAG, "Adopting external display id=" + displayId + " reason=" + reason);
+        targetDisplayId = displayId;
+        presentationDisplay = display;
+        cancelDisplayEvaluationPending();
+        cancelSurfaceTimeout();
+        cancelPresentationRecovery();
+        dismissGamePresentationSafely(true);
+        int displayModeId = displayId == requestedDisplayId ? requestedDisplayModeId : 0;
+        if (!createAndShowPresentation(display, getOrCreatePrefConfig(), displayModeId)) {
+            recoveryAttempts++;
+            Log.w(TAG, "Presentation show failed on display id=" + displayId
+                    + ": " + lastPresentationShowFailure);
+            refreshPrivacyState("show-failed");
+            schedulePresentationRecovery(recoveryBackoffMs(recoveryAttempts));
+            return;
+        }
+        recoveryAttempts = 0;
+        Log.i(TAG, "Presentation shown on display id=" + displayId + " privacy=" + privacyActive);
+        if (!privacyActive) {
+            scheduleSurfaceTimeout();
+        }
+        refreshPrivacyState("presentation-shown");
+    }
+
+    private void cancelDisplayEvaluationPending() {
+        if (displayEvaluationRunnable != null) {
+            mainHandler.removeCallbacks(displayEvaluationRunnable);
+            displayEvaluationRunnable = null;
+        }
+        pendingDisplayEvaluationReason = null;
+    }
+
+    private void attemptPresentationRecovery() {
+        if (destroyed || !presentationAttached) {
+            return;
+        }
+        if (privacyActive && isPresentationShowing()) {
+            applyPrivacyToPresentation();
+            refreshPrivacyState("recovery-shield");
+            return;
+        }
+        if (!privacyActive && hasUsableSurface()) {
+            refreshPrivacyState("recovery-noop");
+            return;
+        }
+        Display display = findBestExternalDisplay();
+        if (display == null) {
+            recoveryAttempts++;
+            Log.i(TAG, "Presentation recovery waiting for external display (attempt="
+                    + recoveryAttempts + ")");
+            if (gamePresentation != null) {
+                dismissGamePresentationSafely(true);
+            }
+            refreshPrivacyState("recovery-no-display");
+            schedulePresentationRecovery(recoveryBackoffMs(recoveryAttempts));
+            return;
+        }
+        Log.i(TAG, "Recreating GamePresentation attempt=" + (recoveryAttempts + 1));
+        adoptDisplayAndCreate(display, "recovery");
     }
 
     public void onDisplayAvailabilityChanged() {
         if (destroyed || !presentationAttached) {
             return;
         }
-        if (displayManager != null) {
-            Display display = displayManager.getDisplay(targetDisplayId);
-            if (display != null) {
-                presentationDisplay = display;
-            }
-        }
-        if (!hasUsableSurface()) {
-            schedulePresentationRecovery(200);
-        }
-        refreshPrivacyState("display-changed");
+        Log.i(TAG, "Display availability changed");
+        scheduleDisplayEvaluation("availability-changed");
+        refreshPrivacyState("display-availability");
     }
 
     public void setControllerPrivacyActive(boolean active) {
@@ -405,11 +644,54 @@ public class StreamPresentationService extends Service {
         if (availableSurface == null || !availableSurface.isValid()) {
             return false;
         }
+        if (displayManager != null && targetDisplayId != Display.INVALID_DISPLAY
+                && displayManager.getDisplay(targetDisplayId) == null) {
+            return false;
+        }
         return gamePresentation != null && gamePresentation.isShowing();
     }
 
     private boolean isPresentationShowing() {
         return gamePresentation != null && gamePresentation.isShowing();
+    }
+
+    private boolean queryScreenInteractive() {
+        boolean screenInteractive = true;
+        try {
+            PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (powerManager != null) {
+                screenInteractive = powerManager.isInteractive();
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return screenInteractive;
+    }
+
+    private boolean queryKeyguardLocked() {
+        boolean keyguardLocked = false;
+        try {
+            KeyguardManager keyguardManager =
+                    (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            if (keyguardManager != null) {
+                keyguardLocked = keyguardManager.isKeyguardLocked();
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return keyguardLocked;
+    }
+
+    private boolean computeCurrentPrivacyDesired(boolean shieldEnabled) {
+        return computePrivacyActive(
+                shieldEnabled,
+                controllerPrivacyActive,
+                queryScreenInteractive(),
+                queryKeyguardLocked());
+    }
+
+    private void applyPrivacyToPresentation() {
+        if (gamePresentation != null) {
+            gamePresentation.setPrivacyMode(privacyActive);
+        }
     }
 
     private void refreshPrivacyState(String reason) {
@@ -418,26 +700,12 @@ public class StreamPresentationService extends Service {
         }
         boolean shieldEnabled = presentationPrefConfig != null
                 && presentationPrefConfig.enableDockPrivacyShield;
-        boolean screenInteractive = true;
-        boolean keyguardLocked = false;
-        try {
-            PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            if (powerManager != null) {
-                screenInteractive = powerManager.isInteractive();
-            }
-        } catch (RuntimeException ignored) {
-        }
-        try {
-            KeyguardManager keyguardManager = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-            if (keyguardManager != null) {
-                keyguardLocked = keyguardManager.isKeyguardLocked();
-            }
-        } catch (RuntimeException ignored) {
-        }
-
+        boolean screenInteractive = queryScreenInteractive();
+        boolean keyguardLocked = queryKeyguardLocked();
         boolean nextPrivacy = computePrivacyActive(
                 shieldEnabled, controllerPrivacyActive, screenInteractive, keyguardLocked);
-        if (nextPrivacy != privacyActive) {
+        boolean privacyChanged = nextPrivacy != privacyActive;
+        if (privacyChanged) {
             privacyActive = nextPrivacy;
             Log.i(TAG, "External display privacy=" + privacyActive
                     + " reason=" + reason
@@ -448,65 +716,40 @@ public class StreamPresentationService extends Service {
                 presentationStateListener.onPresentationPrivacyChanged(privacyActive);
             }
         }
+        applyPrivacyToPresentation();
+
+        if (privacyChanged) {
+            if (privacyActive) {
+                cancelSurfaceTimeout();
+                if (isPresentationShowing()) {
+                    cancelPresentationRecovery();
+                }
+            } else if (!hasUsableSurface()) {
+                if (surfaceTimeoutRunnable == null) {
+                    scheduleSurfaceTimeout();
+                }
+            }
+        }
+
+        if (presentationAttached && gamePresentation == null) {
+            schedulePresentationRecovery(recoveryBackoffMs(Math.max(1, recoveryAttempts)));
+        }
+
         applyPresentationLayers(reason);
     }
 
     private void applyPresentationLayers(String reason) {
-        boolean surfaceAvailable = hasUsableSurface();
+        boolean usable = hasUsableSurface();
         boolean showing = isPresentationShowing();
-        boolean shieldNeeded = shouldShowPrivacyShield(privacyActive, surfaceAvailable, showing);
-        if (shieldNeeded) {
+        if (privacyActive || !showing || !usable) {
             dismissPerformanceOverlayInternal();
-            String message = privacyActive
-                    ? getString(R.string.dock_privacy_shield_message)
-                    : getString(R.string.dock_display_paused_message);
-            showOrUpdatePrivacyShield(message);
-            Log.i(TAG, "Privacy shield active reason=" + reason
-                    + " surface=" + surfaceAvailable
-                    + " presentationShowing=" + showing);
+        } else if (presentationPrefConfig != null && presentationPrefConfig.enablePerfOverlay
+                && lastPerformanceText != null && !lastPerformanceText.isEmpty()) {
+            showOrUpdatePerformanceOverlay(lastPerformanceText);
         } else {
-            dismissPrivacyShieldInternal();
-            if (presentationPrefConfig != null && presentationPrefConfig.enablePerfOverlay
-                    && lastPerformanceText != null && !lastPerformanceText.isEmpty()) {
-                showOrUpdatePerformanceOverlay(lastPerformanceText);
-            } else {
-                dismissPerformanceOverlayInternal();
-            }
+            dismissPerformanceOverlayInternal();
         }
         updateNotificationState();
-    }
-
-    private void showOrUpdatePrivacyShield(String message) {
-        if (presentationDisplay == null) {
-            return;
-        }
-        if (privacyShieldPresentation != null && !privacyShieldPresentation.isShowing()) {
-            dismissPrivacyShieldInternal();
-        }
-        if (privacyShieldPresentation == null) {
-            PrivacyShieldPresentation shield = new PrivacyShieldPresentation(this, presentationDisplay);
-            shield.setMessage(message);
-            if (!shield.showSafely()) {
-                try {
-                    shield.dismiss();
-                } catch (RuntimeException ignored) {
-                }
-                return;
-            }
-            privacyShieldPresentation = shield;
-        } else {
-            privacyShieldPresentation.setMessage(message);
-        }
-    }
-
-    private void dismissPrivacyShieldInternal() {
-        if (privacyShieldPresentation != null) {
-            try {
-                privacyShieldPresentation.dismiss();
-            } catch (RuntimeException ignored) {
-            }
-            privacyShieldPresentation = null;
-        }
     }
 
     public Surface getSurface() {
@@ -547,10 +790,11 @@ public class StreamPresentationService extends Service {
             return;
         }
         lastPerformanceText = text;
-        if (privacyActive || (presentationPrefConfig != null && !presentationPrefConfig.enablePerfOverlay)) {
+        if (privacyActive || presentationPrefConfig == null
+                || !presentationPrefConfig.enablePerfOverlay) {
             return;
         }
-        if (shouldShowPrivacyShield(privacyActive, hasUsableSurface(), isPresentationShowing())) {
+        if (!hasUsableSurface()) {
             return;
         }
         showOrUpdatePerformanceOverlay(text);
@@ -559,10 +803,8 @@ public class StreamPresentationService extends Service {
     private void showOrUpdatePerformanceOverlay(String text) {
         if (presentationDisplay == null || presentationPrefConfig == null
                 || text == null || text.isEmpty()
-                || !presentationPrefConfig.enablePerfOverlay) {
-            return;
-        }
-        if (privacyShieldPresentation != null && privacyShieldPresentation.isShowing()) {
+                || !presentationPrefConfig.enablePerfOverlay
+                || privacyActive || !hasUsableSurface()) {
             return;
         }
         if (performanceOverlayPresentation != null && !performanceOverlayPresentation.isShowing()) {
@@ -602,22 +844,24 @@ public class StreamPresentationService extends Service {
         displayListener = new DisplayManager.DisplayListener() {
             @Override
             public void onDisplayAdded(int displayId) {
-                if (displayId == targetDisplayId) {
-                    onDisplayAvailabilityChanged();
+                Log.i(TAG, "Display added id=" + displayId);
+                if (presentationAttached) {
+                    scheduleDisplayEvaluation("added:" + displayId);
                 }
             }
 
             @Override
             public void onDisplayRemoved(int displayId) {
-                if (displayId == targetDisplayId) {
-                    Log.i(TAG, "External display removed id=" + displayId);
+                Log.i(TAG, "Display removed id=" + displayId);
+                if (presentationAttached) {
+                    scheduleDisplayEvaluation("removed:" + displayId);
                 }
             }
 
             @Override
             public void onDisplayChanged(int displayId) {
-                if (displayId == targetDisplayId) {
-                    onDisplayAvailabilityChanged();
+                if (displayId != Display.DEFAULT_DISPLAY && presentationAttached) {
+                    scheduleDisplayEvaluation("changed:" + displayId);
                 }
             }
         };
@@ -735,24 +979,17 @@ public class StreamPresentationService extends Service {
     public void onDestroy() {
         destroyed = true;
         presentationAttached = false;
+        cancelDisplayEvaluationPending();
         mainHandler.removeCallbacksAndMessages(null);
         presentationRecoveryRunnable = null;
         surfaceTimeoutRunnable = null;
+        displayEvaluationRunnable = null;
         unregisterDisplayListener();
         unregisterScreenStateReceiver();
-        dismissPrivacyShieldInternal();
         dismissPerformanceOverlayInternal();
-        if (gamePresentation != null) {
-            GamePresentation presentation = gamePresentation;
-            gamePresentation = null;
-            try {
-                presentation.dismiss();
-            } catch (RuntimeException ignored) {
-            }
-        }
+        dismissGamePresentationSafely(false);
         presentationDisplay = null;
         presentationPrefConfig = null;
-        availableSurface = null;
         pendingSurfaceCallback = null;
         presentationStateListener = null;
         lastPerformanceText = null;
