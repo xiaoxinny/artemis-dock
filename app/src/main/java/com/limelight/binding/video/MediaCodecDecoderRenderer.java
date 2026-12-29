@@ -1412,51 +1412,34 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             frameTimeNanos -= activity.getWindowManager().getDefaultDisplay().getAppVsyncOffsetNanos();
         }
 
-        // Don't render unless a new frame is due. This prevents microstutter when streaming
-        // at a frame rate that doesn't match the display (such as 60 FPS on 120 Hz).
-        long actualFrameTimeDeltaNs = frameTimeNanos - lastRenderedFrameTimeNanos;
-        long expectedFrameTimeDeltaNs = 800000000 / refreshRate; // within 80% of the next frame
-        if (actualFrameTimeDeltaNs >= expectedFrameTimeDeltaNs) {
-            // Render up to one frame when in frame pacing mode.
-            //
-            // NB: Since the queue limit is 2, we won't starve the decoder of output buffers
-            // by holding onto them for too long. This also ensures we will have that 1 extra
-            // frame of buffer to smooth over network/rendering jitter.
-            Integer nextOutputBuffer = outputBufferQueue.poll();
-            if (nextOutputBuffer != null) {
-                try {
-                    boolean rendered = false;
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                        if (preferLowerDelays) {
-                            // ULL: present at next VSYNC (no scheduling)
-                            rendered = releaseWithPolicy(nextOutputBuffer, System.nanoTime());
-                        } else {
-                            // Smooth/Balanced: keep timestamp scheduling
-                            rendered = renderOutputBuffer(nextOutputBuffer, frameTimeNanos);
-                        }
+        // Render at most one queued frame per vsync. The producer queue is already fed at
+        // the stream frame rate, so a fixed 800ms/refreshRate gate drops a 60 Hz stream
+        // to 45 FPS on 90 Hz displays. Polling one buffer per vsync preserves 60 FPS on
+        // any refresh rate while the queue limit bounds latency.
+        Integer nextOutputBuffer = outputBufferQueue.poll();
+        if (nextOutputBuffer != null) {
+            try {
+                boolean rendered = false;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    if (preferLowerDelays) {
+                        // ULL: present at next VSYNC (no scheduling)
+                        rendered = releaseWithPolicy(nextOutputBuffer, System.nanoTime());
                     } else {
-                        if (android.os.Build.VERSION.SDK_INT >= 21) {
-                            long __ts = System.nanoTime();
-                            rendered = releaseWithPolicy(nextOutputBuffer, System.nanoTime());
-                        } else {
-                            if (android.os.Build.VERSION.SDK_INT >= 21) {
-                                long __ts = System.nanoTime();
-                                rendered = releaseWithPolicy(nextOutputBuffer, frameTimeNanos);
-                            } else {
-                                rendered = releaseWithPolicy(nextOutputBuffer, frameTimeNanos);
-                            }
-                        }
+                        // Smooth/Balanced: keep timestamp scheduling
+                        rendered = renderOutputBuffer(nextOutputBuffer, frameTimeNanos);
                     }
+                } else {
+                    rendered = releaseWithPolicy(nextOutputBuffer, frameTimeNanos);
+                }
 
-                    if (rendered) {
-                        lastRenderedFrameTimeNanos = frameTimeNanos;
-                        activeWindowVideoStats.totalFramesRendered++;
-                    }
-                } catch (IllegalStateException e) {
-                    releaseOutputBufferDropped(nextOutputBuffer);
-                    if (!renderSurfaceLost && renderSurfaceUsable) {
-                        handleDecoderException(e);
-                    }
+                if (rendered) {
+                    lastRenderedFrameTimeNanos = frameTimeNanos;
+                    activeWindowVideoStats.totalFramesRendered++;
+                }
+            } catch (IllegalStateException e) {
+                releaseOutputBufferDropped(nextOutputBuffer);
+                if (!renderSurfaceLost && renderSurfaceUsable) {
+                    handleDecoderException(e);
                 }
             }
         }
@@ -1579,25 +1562,38 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     /* LATEST_ONLY_LOW_LATENCY */
                     if (!preferLowerDelays) {
                         try {
-                            android.media.MediaCodec.BufferInfo __tmpInfo = new android.media.MediaCodec.BufferInfo();
-                            int __idx = videoDecoder.dequeueOutputBuffer(__tmpInfo, 0);
+                            int __outIndex = videoDecoder.dequeueOutputBuffer(info, getOutputDequeueTimeoutUs());
+                            if (__outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                                continue;
+                            }
+                            if (__outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                LimeLog.info("Output format changed");
+                                outputFormat = videoDecoder.getOutputFormat();
+                                LimeLog.info("New output format: " + outputFormat);
+                                continue;
+                            }
+
                             int __last = -1;
                             long __lastPtsUs = -1L;
+                            if (__outIndex >= 0) {
+                                __last = __outIndex;
+                                __lastPtsUs = info.presentationTimeUs;
+                            }
 
-                            // Drain non-blocking; keep only the newest buffer
-                            while (__idx >= 0) {
+                            // Drain any additional ready buffers non-blocking; keep only the newest
+                            int __idx;
+                            while ((__idx = videoDecoder.dequeueOutputBuffer(info, 0)) >= 0) {
                                 if (__last >= 0) {
-                                    try { videoDecoder.releaseOutputBuffer(__last, false); } catch (Throwable ignored) {}
+                                    releaseOutputBufferDropped(__last);
                                 }
                                 __last = __idx;
-                                __lastPtsUs = __tmpInfo.presentationTimeUs;
-                                __idx = videoDecoder.dequeueOutputBuffer(__tmpInfo, 0);
+                                __lastPtsUs = info.presentationTimeUs;
                             }
 
                             if (__last >= 0) {
                                 long __nowNs = System.nanoTime();
                                 lastOutputNs = __nowNs;
-                                boolean __rendered = releaseWithPolicy(__last, __nowNs);
+                                boolean __rendered = renderOutputBuffer(__last, __nowNs);
                                 if (__rendered) {
                                     activeWindowVideoStats.totalFramesRendered++;
                                 }
@@ -1608,10 +1604,24 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     ewmaDecodeToPresentNs += EWMA_ALPHA * (__d2pNs - ewmaDecodeToPresentNs);
                                     try { updateDecodeLatencyStats(__lastPtsUs); } catch (Throwable ignored) {}
                                 }
-
-                                continue; // handled this iteration
                             }
-                        } catch (Throwable ignored) {}
+                            continue; // handled this iteration without the Choreographer queue
+                        } catch (IllegalStateException e) {
+                            if (renderSurfaceLost && !renderSurfaceUsable) {
+                                try {
+                                    Thread.sleep(5);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                }
+                                continue;
+                            }
+                            handleDecoderException(e);
+                            continue;
+                        } catch (Throwable ignored) {
+                            continue;
+                        } finally {
+                            doCodecRecoveryIfRequired(CR_FLAG_RENDER_THREAD);
+                        }
                     }
                     /* /LATEST_ONLY_LOW_LATENCY */
 

@@ -505,7 +505,9 @@
     <string name="summary_fullexdisplay_mode">Allows full immersive secondary screen mode with automatically matched refresh rate and resolution. Manual settings won\'t apply in this mode.</string>
     <string name="summary_dock_auto_connect">Connect to the last dock host and start its last app when a monitor is attached while the PC list or a PC\'s app list is open. Unplugging re-arms it; a manual Exit is not auto-restarted.</string>
     <string name="title_dock_privacy_shield">Privacy shield on external display</string>
-    <string name="summary_dock_privacy_shield">Blank the external display while the phone is locked or another app, system prompt, or secure screen is in front of the dock controls. The stream stays connected and resumes when you return.</string>
+    <string name="summary_dock_privacy_shield">Blank the external display while the phone is locked, or while an authenticator, password manager, or system permission/security prompt is in front. Ordinary app switching and the notification shade stay visible. Grant Usage access below so sensitive apps and prompts can be detected.</string>
+    <string name="title_dock_privacy_usage_access">Usage access for sensitive-screen privacy</string>
+    <string name="summary_dock_privacy_usage_access">Open Android\'s Usage access settings and allow Artemis Dock so it can detect authenticator, password-manager, permission and biometric screens. Lock-screen blanking works without it.</string>
 
     <!-- Artemis Dock controller chrome -->
     <string name="dock_status_default_host">Artemis Dock</string>

@@ -8,32 +8,6 @@ import org.junit.Test;
 
 public class DockPrivacyPolicyTest {
     @Test
-    public void controllerPrivacy_inactiveWhenResumedFocusedAndNoDialog() {
-        assertFalse(ExternalDisplayControlActivity.computeControllerPrivacyActive(
-                true, true, false));
-    }
-
-    @Test
-    public void controllerPrivacy_activeWhenPaused() {
-        assertTrue(ExternalDisplayControlActivity.computeControllerPrivacyActive(
-                false, true, false));
-        assertTrue(ExternalDisplayControlActivity.computeControllerPrivacyActive(
-                false, false, true));
-    }
-
-    @Test
-    public void controllerPrivacy_activeWhenFocusLostToSystemPrompt() {
-        assertTrue(ExternalDisplayControlActivity.computeControllerPrivacyActive(
-                true, false, false));
-    }
-
-    @Test
-    public void controllerPrivacy_inactiveWhileOwnDialogHoldsFocus() {
-        assertFalse(ExternalDisplayControlActivity.computeControllerPrivacyActive(
-                true, false, true));
-    }
-
-    @Test
     public void privacyActive_requiresShieldEnabled() {
         assertFalse(StreamPresentationService.computePrivacyActive(
                 false, true, false, true));
@@ -42,7 +16,7 @@ public class DockPrivacyPolicyTest {
     }
 
     @Test
-    public void privacyActive_whenControllerBackgroundedOrLocked() {
+    public void privacyActive_forSensitiveForegroundOrLockedScreen() {
         assertTrue(StreamPresentationService.computePrivacyActive(
                 true, true, true, false));
         assertTrue(StreamPresentationService.computePrivacyActive(
@@ -54,9 +28,45 @@ public class DockPrivacyPolicyTest {
     }
 
     @Test
-    public void privacyInactive_whenSafeAndUnlocked() {
+    public void privacyInactive_forOrdinaryAppsAndNotificationShade() {
         assertFalse(StreamPresentationService.computePrivacyActive(
                 true, false, true, false));
+    }
+
+    @Test
+    public void sensitiveForeground_classifiesAuthenticatorAndSecurityPrompts() {
+        assertTrue(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.google.android.apps.authenticator2"));
+        assertTrue(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.authy.authy"));
+        assertTrue(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.x8bit.bitwarden"));
+        assertTrue(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.google.android.permissioncontroller"));
+        assertTrue(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.android.permissioncontroller"));
+        assertTrue(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.oplus.securitypermission"));
+        assertTrue(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.google.android.packageinstaller"));
+        assertTrue(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.oplus.biometric"));
+    }
+
+    @Test
+    public void sensitiveForeground_ignoresOrdinaryAppsShadeAndLaunchers() {
+        assertFalse(StreamPresentationService.isSensitiveForegroundPackage(null));
+        assertFalse(StreamPresentationService.isSensitiveForegroundPackage(""));
+        assertFalse(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.android.systemui"));
+        assertFalse(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.android.launcher"));
+        assertFalse(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.android.chrome"));
+        assertFalse(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.google.android.youtube"));
+        assertFalse(StreamPresentationService.isSensitiveForegroundPackage(
+                "com.xiaoxin.artemisdock"));
     }
 
     @Test

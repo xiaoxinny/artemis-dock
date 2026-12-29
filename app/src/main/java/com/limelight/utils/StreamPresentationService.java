@@ -7,6 +7,8 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStatsManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -29,12 +31,15 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.preferences.PreferenceConfiguration;
 
+import java.util.Locale;
+
 public class StreamPresentationService extends Service {
     private static final String TAG = "MoonlightExtDisplay";
     private static final String CHANNEL_ID = "stream_presentation_channel";
     private static final int NOTIFICATION_ID = 2;
     private static final long SURFACE_TIMEOUT_MS = 1200;
     private static final long DISPLAY_EVALUATION_DEBOUNCE_MS = 150;
+    private static final long SENSITIVE_FOREGROUND_POLL_MS = 300;
 
     public static final String EXTRA_DISPLAY_ID = "displayId";
     public static final String EXTRA_DISPLAY_MODE_ID = "displayModeId";
@@ -66,7 +71,6 @@ public class StreamPresentationService extends Service {
     private int targetDisplayId = Display.INVALID_DISPLAY;
     private boolean presentationAttached;
     private boolean destroyed;
-    private boolean controllerPrivacyActive = true;
     private boolean privacyActive;
     private boolean displayListenerRegistered;
     private boolean screenReceiverRegistered;
@@ -78,6 +82,11 @@ public class StreamPresentationService extends Service {
     private Runnable displayEvaluationRunnable;
     private String pendingDisplayEvaluationReason;
     private int recoveryAttempts;
+    private UsageStatsManager usageStatsManager;
+    private boolean sensitiveForegroundActive;
+    private String foregroundUsagePackage;
+    private long lastUsageQueryEndMs;
+    private Runnable sensitiveForegroundPollRunnable;
 
     public class LocalBinder extends Binder {
         public StreamPresentationService getService() {
@@ -87,14 +96,53 @@ public class StreamPresentationService extends Service {
 
     /**
      * Pure policy helper for unit tests: the external display is private when the
-     * user has enabled the shield and either the controller is not in front, the
-     * screen is off, or the keyguard is showing.
+     * user has enabled the shield and either a sensitive authenticator/password-manager
+     * or system permission/security screen is in front, the screen is off, or the
+     * keyguard is showing. Ordinary app switches and notification shade gestures do
+     * not trigger the shield.
      */
     public static boolean computePrivacyActive(boolean shieldEnabled,
-                                               boolean controllerPrivacyActive,
+                                               boolean sensitiveForeground,
                                                boolean screenInteractive,
                                                boolean keyguardLocked) {
-        return shieldEnabled && (controllerPrivacyActive || !screenInteractive || keyguardLocked);
+        return shieldEnabled && (sensitiveForeground || !screenInteractive || keyguardLocked);
+    }
+
+    /**
+     * Pure classifier for the foreground package reported by UsageStats. Only known
+     * authenticator/password-manager/security-prompt packages are treated as sensitive;
+     * launchers, browsers, notification shade (SystemUI) and ordinary apps stay visible.
+     */
+    static boolean isSensitiveForegroundPackage(String packageName) {
+        if (packageName == null) {
+            return false;
+        }
+        String pkg = packageName.toLowerCase(Locale.US);
+        return pkg.contains("permissioncontroller")
+                || pkg.contains("securitypermission")
+                || pkg.contains("packageinstaller")
+                || pkg.contains("authenticator")
+                || pkg.contains("authy")
+                || pkg.contains("aegis")
+                || pkg.contains("bitwarden")
+                || pkg.contains("1password")
+                || pkg.contains("onepassword")
+                || pkg.contains("keepass")
+                || pkg.contains("lastpass")
+                || pkg.contains("protonpass")
+                || pkg.contains("proton.pass")
+                || pkg.contains("dashlane")
+                || pkg.contains("enpass")
+                || pkg.contains("nordpass")
+                || pkg.contains("samsungpass")
+                || pkg.contains("twofas")
+                || pkg.contains("ente.auth")
+                || pkg.contains("freeotp")
+                || pkg.contains("andotp")
+                || pkg.contains("password")
+                || pkg.contains("biometric")
+                || pkg.contains("fingerprint")
+                || pkg.contains("faceunlock");
     }
 
     /**
@@ -143,6 +191,7 @@ public class StreamPresentationService extends Service {
         startForeground(NOTIFICATION_ID, buildNotification(normalText));
 
         displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        usageStatsManager = (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
         registerDisplayListener();
         registerScreenStateReceiver();
         Log.i(TAG, "StreamPresentationService started");
@@ -188,13 +237,15 @@ public class StreamPresentationService extends Service {
         presentationPrefConfig = prefConfig;
 
         // Set the shield state before the first frame of the Presentation is created.
+        refreshSensitiveForegroundFromUsage();
         boolean shieldEnabled = prefConfig.enableDockPrivacyShield;
         boolean desiredPrivacy = computeCurrentPrivacyDesired(shieldEnabled);
         boolean previousPrivacy = privacyActive;
         privacyActive = desiredPrivacy;
         if (desiredPrivacy != previousPrivacy) {
             Log.i(TAG, "Initial external display privacy=" + desiredPrivacy
-                    + " controllerPrivacy=" + controllerPrivacyActive);
+                    + " sensitiveForeground=" + sensitiveForegroundActive
+                    + " foregroundPackage=" + foregroundUsagePackage);
             // No listener is normally attached yet, but notify one if bind happened first.
             if (presentationStateListener != null) {
                 presentationStateListener.onPresentationPrivacyChanged(privacyActive);
@@ -213,6 +264,7 @@ public class StreamPresentationService extends Service {
         if (!privacyActive) {
             scheduleSurfaceTimeout();
         }
+        startSensitiveForegroundPolling();
         refreshPrivacyState("attached");
     }
 
@@ -631,9 +683,12 @@ public class StreamPresentationService extends Service {
         refreshPrivacyState("display-availability");
     }
 
-    public void setControllerPrivacyActive(boolean active) {
-        controllerPrivacyActive = active;
-        refreshPrivacyState("controller=" + active);
+    public void pollSensitiveForegroundNow() {
+        if (destroyed) {
+            return;
+        }
+        refreshSensitiveForegroundFromUsage();
+        refreshPrivacyState("foreground-poll");
     }
 
     public boolean isPrivacyActive() {
@@ -683,9 +738,70 @@ public class StreamPresentationService extends Service {
     private boolean computeCurrentPrivacyDesired(boolean shieldEnabled) {
         return computePrivacyActive(
                 shieldEnabled,
-                controllerPrivacyActive,
+                sensitiveForegroundActive,
                 queryScreenInteractive(),
                 queryKeyguardLocked());
+    }
+
+    private void startSensitiveForegroundPolling() {
+        if (sensitiveForegroundPollRunnable == null) {
+            sensitiveForegroundPollRunnable = new Runnable() {
+                @Override
+                public void run() {
+                    if (destroyed || !presentationAttached) {
+                        return;
+                    }
+                    refreshSensitiveForegroundFromUsage();
+                    refreshPrivacyState("foreground-poll");
+                    mainHandler.postDelayed(this, SENSITIVE_FOREGROUND_POLL_MS);
+                }
+            };
+        }
+        mainHandler.removeCallbacks(sensitiveForegroundPollRunnable);
+        mainHandler.postDelayed(sensitiveForegroundPollRunnable, SENSITIVE_FOREGROUND_POLL_MS);
+    }
+
+    /**
+     * Reads recent ACTIVITY_RESUMED usage events incrementally. If Usage access is not
+     * granted the query simply returns no events and only lock-screen privacy applies.
+     */
+    private void refreshSensitiveForegroundFromUsage() {
+        if (usageStatsManager == null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long begin = lastUsageQueryEndMs == 0L
+                ? now - 60_000L
+                : Math.max(0L, lastUsageQueryEndMs - 1500L);
+        try {
+            UsageEvents events = usageStatsManager.queryEvents(begin, now);
+            if (events != null) {
+                UsageEvents.Event event = new UsageEvents.Event();
+                long latestResume = -1L;
+                String latestPackage = null;
+                while (events.hasNextEvent()) {
+                    events.getNextEvent(event);
+                    if (event.getEventType() == UsageEvents.Event.ACTIVITY_RESUMED) {
+                        if (event.getTimeStamp() >= latestResume) {
+                            latestResume = event.getTimeStamp();
+                            latestPackage = event.getPackageName();
+                        }
+                    }
+                }
+                if (latestPackage != null && !latestPackage.isEmpty()) {
+                    foregroundUsagePackage = latestPackage;
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Unable to query foreground usage: " + e);
+        }
+        lastUsageQueryEndMs = now;
+        boolean sensitive = isSensitiveForegroundPackage(foregroundUsagePackage);
+        if (sensitive != sensitiveForegroundActive) {
+            sensitiveForegroundActive = sensitive;
+            Log.i(TAG, "Sensitive foreground package=" + foregroundUsagePackage
+                    + " sensitive=" + sensitive);
+        }
     }
 
     private void applyPrivacyToPresentation() {
@@ -703,13 +819,14 @@ public class StreamPresentationService extends Service {
         boolean screenInteractive = queryScreenInteractive();
         boolean keyguardLocked = queryKeyguardLocked();
         boolean nextPrivacy = computePrivacyActive(
-                shieldEnabled, controllerPrivacyActive, screenInteractive, keyguardLocked);
+                shieldEnabled, sensitiveForegroundActive, screenInteractive, keyguardLocked);
         boolean privacyChanged = nextPrivacy != privacyActive;
         if (privacyChanged) {
             privacyActive = nextPrivacy;
             Log.i(TAG, "External display privacy=" + privacyActive
                     + " reason=" + reason
-                    + " controllerPrivacy=" + controllerPrivacyActive
+                    + " sensitiveForeground=" + sensitiveForegroundActive
+                    + " foregroundPackage=" + foregroundUsagePackage
                     + " interactive=" + screenInteractive
                     + " keyguard=" + keyguardLocked);
             if (presentationStateListener != null) {
@@ -984,6 +1101,7 @@ public class StreamPresentationService extends Service {
         presentationRecoveryRunnable = null;
         surfaceTimeoutRunnable = null;
         displayEvaluationRunnable = null;
+        sensitiveForegroundPollRunnable = null;
         unregisterDisplayListener();
         unregisterScreenStateReceiver();
         dismissPerformanceOverlayInternal();

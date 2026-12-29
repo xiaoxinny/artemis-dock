@@ -149,7 +149,6 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private DisplayManager.DisplayListener externalDisplayListener;
     private int externalDisplayId = Display.DEFAULT_DISPLAY;
     private static final long EXTERNAL_DISPLAY_REMOVAL_VERIFY_MS = 500;
-    private boolean dockControllerPrivacyActive = true;
     private Runnable pendingExternalDisplayRemovalCheck;
 
     private int lastButtonState = 0;
@@ -2051,7 +2050,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
         if (boundToPresentationService) {
             if (streamPresentationService != null) {
-                streamPresentationService.setControllerPrivacyActive(dockControllerPrivacyActive);
+                streamPresentationService.pollSensitiveForegroundNow();
                 streamPresentationService.requestSurface(() -> tryStartStream(streamPresentationService.getSurface()));
             }
             return;
@@ -2108,7 +2107,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                         }
                     }
                 });
-                streamPresentationService.setControllerPrivacyActive(dockControllerPrivacyActive);
+                streamPresentationService.pollSensitiveForegroundNow();
                 streamPresentationService.requestSurface(() -> tryStartStream(streamPresentationService.getSurface()));
             }
 
@@ -2134,13 +2133,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         return inPresentationMode && !presentationSessionEnding && !finishing;
     }
 
-    public void setDockControllerPrivacyActive(boolean active) {
-        if (dockControllerPrivacyActive != active) {
-            LimeLog.info("Dock controller privacy active=" + active);
-        }
-        dockControllerPrivacyActive = active;
+    public void requestDockPrivacyRefresh() {
         if (inPresentationMode && streamPresentationService != null) {
-            streamPresentationService.setControllerPrivacyActive(active);
+            streamPresentationService.pollSensitiveForegroundNow();
         }
     }
 
