@@ -210,6 +210,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private RendererException initialException;
     private long initialExceptionTimestamp;
     private static final int EXCEPTION_REPORT_DELAY_MS = 3000;
+    private volatile int deferredRecoveryType = CR_RECOVERY_TYPE_NONE;
+    private long lastRecoveryDeferLogMs;
+
+    private void logRecoveryDeferralOnce(String reason) {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastRecoveryDeferLogMs >= 1000) {
+            lastRecoveryDeferLogMs = now;
+            LimeLog.warning(reason);
+        }
+    }
 
     private VideoStats activeWindowVideoStats;
     private VideoStats lastWindowVideoStats;
@@ -421,6 +431,59 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             pendingRenderSurface = surface;
         }
         LimeLog.info("Decoder output surface update queued");
+        rearmDeferredCodecRecoveryIfNeeded();
+    }
+
+    private boolean hasValidRenderTargetSurface() {
+        synchronized (renderTargetLock) {
+            return (pendingRenderSurface != null && pendingRenderSurface.isValid())
+                    || (renderTarget != null && renderTarget.isValid());
+        }
+    }
+
+    static boolean shouldDeferCodecRecoveryForMissingSurface(boolean hasValidSurface) {
+        return !hasValidSurface;
+    }
+
+    private void rearmDeferredCodecRecoveryIfNeeded() {
+        if (deferredRecoveryType == CR_RECOVERY_TYPE_NONE || !hasValidRenderTargetSurface()) {
+            return;
+        }
+        synchronized (codecRecoveryMonitor) {
+            int deferred = deferredRecoveryType;
+            if (deferred == CR_RECOVERY_TYPE_NONE || !hasValidRenderTargetSurface()) {
+                return;
+            }
+            deferredRecoveryType = CR_RECOVERY_TYPE_NONE;
+            codecRecoveryAttempts = 0;
+            if (deferred == CR_RECOVERY_TYPE_RESTART) {
+                if (!codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, CR_RECOVERY_TYPE_RESTART)) {
+                    codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_FLUSH, CR_RECOVERY_TYPE_RESTART);
+                }
+            } else {
+                if (!codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, deferred)) {
+                    codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_FLUSH, deferred);
+                    codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_RESTART, deferred);
+                }
+            }
+            LimeLog.info("Re-armed deferred codec recovery type=" + deferred);
+        }
+    }
+
+    private void deferRecoveryForMissingSurfaceLocked(int desiredType) {
+        int deferred = desiredType;
+        if (deferred == CR_RECOVERY_TYPE_NONE || deferred == CR_RECOVERY_TYPE_FLUSH) {
+            deferred = CR_RECOVERY_TYPE_RESTART;
+        }
+        if (videoDecoder == null && deferred == CR_RECOVERY_TYPE_RESTART) {
+            deferred = CR_RECOVERY_TYPE_RESET;
+        }
+        deferredRecoveryType = deferred;
+        codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+        codecRecoveryThreadQuiescedFlags = 0;
+        codecRecoveryMonitor.notifyAll();
+        logRecoveryDeferralOnce("Deferring codec recovery (type=" + deferred
+                + ") until a valid output surface is available");
     }
 
     public void notifyRenderSurfaceUnavailable() {
@@ -764,7 +827,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             targetSurface = renderTarget;
         }
         if (targetSurface == null || !targetSurface.isValid()) {
-            throw new IllegalStateException("No valid render surface for decoder");
+            throw new RenderSurfaceUnavailableException("No valid render surface for decoder");
         }
 
         videoDecoder.configure(format, targetSurface, null, 0);
@@ -799,6 +862,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // Start the decoder
         videoDecoder.start();
 
+        boolean surfaceUsable;
         synchronized (renderTargetLock) {
             if (!targetSurface.isValid()) {
                 renderSurfaceUsable = false;
@@ -810,7 +874,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 renderTarget = targetSurface;
                 renderSurfaceUsable = true;
                 renderSurfaceLost = false;
+            } else {
+                renderSurfaceUsable = true;
+                renderSurfaceLost = false;
             }
+            surfaceUsable = renderSurfaceUsable;
+        }
+        if (surfaceUsable) {
+            codecRecoveryAttempts = 0;
+            initialException = null;
+            deferredRecoveryType = CR_RECOVERY_TYPE_NONE;
         }
 
 // Diagnostics: dump negotiated input/output formats and check vendor keys acceptance
@@ -993,6 +1066,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             return false;
         }
 
+        if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+            logRecoveryDeferralOnce("Codec recovery is waiting for a valid output surface");
+            return true;
+        }
+
         // We need some sort of recovery, so quiesce all threads before starting that
         synchronized (codecRecoveryMonitor) {
             if (choreographerHandlerThread == null) {
@@ -1009,18 +1087,28 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 nextInputBufferIndex = -1;
                 outputBufferQueue.clear();
 
+                int requestedRecovery = codecRecoveryType.get();
+                if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+                    deferRecoveryForMissingSurfaceLocked(requestedRecovery);
+                    return true;
+                }
+
                 // If we just need a flush, do so now with all threads quiesced.
                 if (codecRecoveryType.get() == CR_RECOVERY_TYPE_FLUSH) {
-                    LimeLog.warning("Flushing decoder");
-                    try {
-                        videoDecoder.flush();
-                        codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
-                    } catch (IllegalStateException e) {
-                        e.printStackTrace();
-
-                        // Something went wrong during the restart, let's use a bigger hammer
-                        // and try a reset instead.
+                    if (videoDecoder == null) {
                         codecRecoveryType.set(CR_RECOVERY_TYPE_RESTART);
+                    } else {
+                        LimeLog.warning("Flushing decoder");
+                        try {
+                            videoDecoder.flush();
+                            codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+                        } catch (IllegalStateException e) {
+                            e.printStackTrace();
+
+                            // Something went wrong during the flush, let's use a bigger hammer
+                            // and try a restart instead.
+                            codecRecoveryType.set(CR_RECOVERY_TYPE_RESTART);
+                        }
                     }
                 }
 
@@ -1032,43 +1120,69 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
                 // For "recoverable" exceptions, we can just stop, reconfigure, and restart.
                 if (codecRecoveryType.get() == CR_RECOVERY_TYPE_RESTART) {
-                    LimeLog.warning("Trying to restart decoder after CodecException");
-                    try {
-                        videoDecoder.stop();
-                        configureAndStartDecoder(configuredFormat);
-                        codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
-                    } catch (IllegalArgumentException e) {
-                        e.printStackTrace();
-
-                        // Our Surface is probably invalid, so just stop
-                        stopping = true;
-                        codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
-                    } catch (IllegalStateException e) {
-                        e.printStackTrace();
-
-                        // Something went wrong during the restart, let's use a bigger hammer
-                        // and try a reset instead.
+                    if (videoDecoder == null) {
                         codecRecoveryType.set(CR_RECOVERY_TYPE_RESET);
+                    } else {
+                        LimeLog.warning("Trying to restart decoder after CodecException");
+                        try {
+                            videoDecoder.stop();
+                            configureAndStartDecoder(configuredFormat);
+                            codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+                        } catch (RenderSurfaceUnavailableException e) {
+                            e.printStackTrace();
+                            deferRecoveryForMissingSurfaceLocked(CR_RECOVERY_TYPE_RESET);
+                            return true;
+                        } catch (IllegalArgumentException e) {
+                            e.printStackTrace();
+                            if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+                                deferRecoveryForMissingSurfaceLocked(CR_RECOVERY_TYPE_RESET);
+                                return true;
+                            }
+                            // Our Surface is probably invalid, so just stop
+                            stopping = true;
+                            codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+                        } catch (IllegalStateException e) {
+                            e.printStackTrace();
+                            if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+                                deferRecoveryForMissingSurfaceLocked(CR_RECOVERY_TYPE_RESET);
+                                return true;
+                            }
+                            // Something went wrong during the restart, let's use a bigger hammer
+                            // and try a reset instead.
+                            codecRecoveryType.set(CR_RECOVERY_TYPE_RESET);
+                        }
                     }
                 }
 
                 // For "non-recoverable" exceptions on L+, we can call reset() to recover
                 // without having to recreate the entire decoder again.
-                if (codecRecoveryType.get() == CR_RECOVERY_TYPE_RESET && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                if (codecRecoveryType.get() == CR_RECOVERY_TYPE_RESET
+                        && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
+                        && videoDecoder != null) {
                     LimeLog.warning("Trying to reset decoder after CodecException");
                     try {
                         videoDecoder.reset();
                         configureAndStartDecoder(configuredFormat);
                         codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+                    } catch (RenderSurfaceUnavailableException e) {
+                        e.printStackTrace();
+                        deferRecoveryForMissingSurfaceLocked(CR_RECOVERY_TYPE_RESET);
+                        return true;
                     } catch (IllegalArgumentException e) {
                         e.printStackTrace();
-
+                        if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+                            deferRecoveryForMissingSurfaceLocked(CR_RECOVERY_TYPE_RESET);
+                            return true;
+                        }
                         // Our Surface is probably invalid, so just stop
                         stopping = true;
                         codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
                     } catch (IllegalStateException e) {
                         e.printStackTrace();
-
+                        if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+                            deferRecoveryForMissingSurfaceLocked(CR_RECOVERY_TYPE_RESET);
+                            return true;
+                        }
                         // Something went wrong during the reset, we'll have to resort to
                         // releasing and recreating the decoder now.
                     }
@@ -1077,8 +1191,18 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 // If we _still_ haven't managed to recover, go for the nuclear option and just
                 // throw away the old decoder and reinitialize a new one from scratch.
                 if (codecRecoveryType.get() == CR_RECOVERY_TYPE_RESET) {
+                    if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+                        deferRecoveryForMissingSurfaceLocked(CR_RECOVERY_TYPE_RESET);
+                        return true;
+                    }
                     LimeLog.warning("Trying to recreate decoder after CodecException");
-                    videoDecoder.release();
+                    if (videoDecoder != null) {
+                        try {
+                            videoDecoder.release();
+                        } catch (Throwable ignored) {
+                        }
+                        videoDecoder = null;
+                    }
 
                     try {
                         int err = initializeDecoder(true);
@@ -1086,13 +1210,24 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                             throw new IllegalStateException("Decoder reset failed: " + err);
                         }
                         codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+                    } catch (RenderSurfaceUnavailableException e) {
+                        e.printStackTrace();
+                        deferRecoveryForMissingSurfaceLocked(CR_RECOVERY_TYPE_RESET);
+                        return true;
                     } catch (IllegalArgumentException e) {
                         e.printStackTrace();
-
+                        if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+                            deferRecoveryForMissingSurfaceLocked(CR_RECOVERY_TYPE_RESET);
+                            return true;
+                        }
                         // Our Surface is probably invalid, so just stop
                         stopping = true;
                         codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
                     } catch (IllegalStateException e) {
+                        if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+                            deferRecoveryForMissingSurfaceLocked(CR_RECOVERY_TYPE_RESET);
+                            return true;
+                        }
                         // If we failed to recover after all of these attempts, just crash
                         if (!reportedCrash) {
                             reportedCrash = true;
@@ -1135,6 +1270,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // Eat decoder exceptions if we're in the process of stopping
         if (stopping) {
             return false;
+        }
+
+        if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+            logRecoveryDeferralOnce("Ignoring decoder exception while output surface is unavailable: " + e);
+            return true;
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && e instanceof CodecException) {
@@ -1225,6 +1365,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             if (initialException != null) {
                 // This isn't the first time we've had an exception processing video
                 if (SystemClock.uptimeMillis() - initialExceptionTimestamp >= EXCEPTION_REPORT_DELAY_MS) {
+                    if (shouldDeferCodecRecoveryForMissingSurface(hasValidRenderTargetSurface())) {
+                        logRecoveryDeferralOnce("Deferring decoder crash report while output surface is unavailable");
+                        return true;
+                    }
                     // It's been over 3 seconds and we're still getting exceptions. Throw the original now.
                     if (!reportedCrash) {
                         reportedCrash = true;
@@ -1251,7 +1395,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             return;
         }
 
-        if (!canRenderOutput()) {
+        if (!canRenderOutput() || videoDecoder == null || codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE) {
             Integer dropped;
             while ((dropped = outputBufferQueue.poll()) != null) {
                 releaseOutputBufferDropped(dropped);
@@ -1400,6 +1544,35 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 long lastOutputNs = System.nanoTime();
                 while (!stopping) {
                     applyPendingRenderSurface();
+                    if (videoDecoder == null) {
+                        if (hasValidRenderTargetSurface()
+                                && codecRecoveryType.get() == CR_RECOVERY_TYPE_NONE
+                                && deferredRecoveryType == CR_RECOVERY_TYPE_NONE) {
+                            codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, CR_RECOVERY_TYPE_RESET);
+                        }
+                        doCodecRecoveryIfRequired(CR_FLAG_RENDER_THREAD);
+                        if (videoDecoder == null) {
+                            try {
+                                Thread.sleep(5);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    if (codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE) {
+                        doCodecRecoveryIfRequired(CR_FLAG_RENDER_THREAD);
+                        if (codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE || videoDecoder == null) {
+                            try {
+                                Thread.sleep(2);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     /* LATEST_ONLY_LOW_LATENCY */
                     if (!preferLowerDelays) {
                         try {
@@ -1420,6 +1593,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
                             if (__last >= 0) {
                                 long __nowNs = System.nanoTime();
+                                lastOutputNs = __nowNs;
                                 boolean __rendered = releaseWithPolicy(__last, __nowNs);
                                 if (__rendered) {
                                     activeWindowVideoStats.totalFramesRendered++;
@@ -1453,6 +1627,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         }
 
                         if (outIndex >= 0) {
+                            lastOutputNs = System.nanoTime();
                             // --- flags per gestire le statistiche in modo robusto ---
                             boolean statsUpdated = false;
                             boolean frameDropped = false;
@@ -1712,16 +1887,18 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 try {
                     final long __nowNs = System.nanoTime();
                     if (__nowNs - lastOutputNs > 1_200_000_000L) { // ~1.2s without output → likely C2 sleep
-                        LimeLog.warning("Decoder watchdog: no output >1.2s, flushing codec to recover...");
-                        try {
-                            videoDecoder.flush();
-                        } catch (Throwable ignored) {}
-                        try {
-                            android.os.Bundle __poke = new android.os.Bundle();
-                            __poke.putInt("priority", 0);
-                            videoDecoder.setParameters(__poke);
-                        } catch (Throwable ignored) {}
                         lastOutputNs = __nowNs;
+                        if (videoDecoder != null && canRenderOutput()) {
+                            LimeLog.warning("Decoder watchdog: no output >1.2s, flushing codec to recover...");
+                            try {
+                                videoDecoder.flush();
+                            } catch (Throwable ignored) {}
+                            try {
+                                android.os.Bundle __poke = new android.os.Bundle();
+                                __poke.putInt("priority", 0);
+                                videoDecoder.setParameters(__poke);
+                            } catch (Throwable ignored) {}
+                        }
                     }
                 } catch (Throwable ignored) {}
             }
@@ -1737,6 +1914,22 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         if (nextInputBuffer != null) {
             // We already have an input buffer
             return true;
+        }
+
+        if (videoDecoder == null) {
+            if (hasValidRenderTargetSurface()
+                    && codecRecoveryType.get() == CR_RECOVERY_TYPE_NONE
+                    && deferredRecoveryType == CR_RECOVERY_TYPE_NONE) {
+                codecRecoveryType.compareAndSet(CR_RECOVERY_TYPE_NONE, CR_RECOVERY_TYPE_RESET);
+            }
+            doCodecRecoveryIfRequired(CR_FLAG_INPUT_THREAD);
+            return false;
+        }
+        if (codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE) {
+            doCodecRecoveryIfRequired(CR_FLAG_INPUT_THREAD);
+            if (codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE || videoDecoder == null) {
+                return false;
+            }
         }
 
         startTime = SystemClock.uptimeMillis();
@@ -1789,7 +1982,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         if (nextInputBuffer == null) {
             // We've been hung for 5 seconds and no other exception was reported,
             // so generate a decoder hung exception
-            if (deltaMs >= 5000 && initialException == null) {
+            if (deltaMs >= 5000 && initialException == null
+                    && !renderingSuspended && hasValidRenderTargetSurface()) {
                 DecoderHungException decoderHungException = new DecoderHungException(deltaMs);
                 if (!reportedCrash) {
                     reportedCrash = true;
@@ -1823,6 +2017,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // Stop any active codec recovery operations
         synchronized (codecRecoveryMonitor) {
             codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
+            deferredRecoveryType = CR_RECOVERY_TYPE_NONE;
+            codecRecoveryThreadQuiescedFlags = 0;
             codecRecoveryMonitor.notifyAll();
         }
 
@@ -1875,7 +2071,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     @Override
     public void cleanup() {
-        videoDecoder.release();
+        if (videoDecoder != null) {
+            try {
+                videoDecoder.release();
+            } catch (Throwable ignored) {
+            }
+            videoDecoder = null;
+        }
     }
 
     @Override
@@ -1910,6 +2112,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     private boolean queueNextInputBuffer(long timestampUs, int codecFlags) {
         boolean codecRecovered;
+        if (videoDecoder == null) {
+            return false;
+        }
 
         try {
             videoDecoder.queueInputBuffer(nextInputBufferIndex,
@@ -2485,6 +2690,14 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     public String getMinDecoderLatencyFullLog() {
         return minDecodeTimeFullLog;
+    }
+
+    static class RenderSurfaceUnavailableException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        RenderSurfaceUnavailableException(String message) {
+            super(message);
+        }
     }
 
     static class DecoderHungException extends RuntimeException {
