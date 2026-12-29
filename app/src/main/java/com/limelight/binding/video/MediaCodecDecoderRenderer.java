@@ -550,6 +550,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         renderSurfaceLost = false;
                     }
                 }
+                if (renderSurfaceUsable && !renderSurfaceLost) {
+                    initialException = null;
+                }
                 LimeLog.info("Decoder output surface rebound");
             } catch (IllegalStateException | IllegalArgumentException e) {
                 LimeLog.warning("Unable to update decoder output surface: " + e);
