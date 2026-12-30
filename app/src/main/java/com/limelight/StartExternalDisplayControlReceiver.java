@@ -27,12 +27,14 @@ public class StartExternalDisplayControlReceiver extends BroadcastReceiver {
         Intent intentTouchpad = new Intent(context, ExternalDisplayControlActivity.class);
         intentTouchpad.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         try {
+            Context launchContext = context.getApplicationContext() != null
+                    ? context.getApplicationContext() : context;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Bundle optionsDefault = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle();
-                context.startActivity(intentTouchpad, optionsDefault);
+                launchContext.startActivity(intentTouchpad, optionsDefault);
             }
             else {
-                context.startActivity(intentTouchpad);
+                launchContext.startActivity(intentTouchpad);
             }
             return true;
         }

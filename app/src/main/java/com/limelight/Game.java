@@ -145,6 +145,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         ExternalControllerView.InputCallbacks,
         PerfOverlayListener, UsbDriverService.UsbDriverStateListener, View.OnKeyListener {
     public static Game instance;
+    private boolean retainedHeadlessPresentationHost;
 
     private DisplayManager.DisplayListener externalDisplayListener;
     private int externalDisplayId = Display.DEFAULT_DISPLAY;
@@ -1401,6 +1402,12 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
 
+        if (isDestroyed()) {
+            // The controller Activity handles phone configuration changes. The retained
+            // headless stream host has no live phone window to relayout.
+            return;
+        }
+
         // Set requested orientation for possible new screen size
         setPreferredOrientationForActivity();
 
@@ -1729,6 +1736,25 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         return launchMode == ExternalDisplayLaunchMode.PRESENTATION
                 ? "display-mismatch"
                 : "none";
+    }
+
+    static boolean shouldRetainHeadlessPresentationHost(boolean inPresentationMode,
+                                                        boolean presentationSessionEnding,
+                                                        boolean connectionActive) {
+        // If the OS/ColorOS destroys the stopped stream-host Activity (even via a task
+        // finish) while a dock connection is still live and the session was not ended
+        // explicitly, retain the host object and its connection/decoder/input/service
+        // binding. Explicit exits mark presentationSessionEnding or stop the connection
+        // first, so those still take the normal cleanup path.
+        return inPresentationMode && !presentationSessionEnding && connectionActive;
+    }
+
+    public boolean isPresentationHostAvailable() {
+        return !isFinishing() && (!isDestroyed() || retainedHeadlessPresentationHost);
+    }
+
+    public boolean isRetainedHeadlessPresentationHost() {
+        return retainedHeadlessPresentationHost;
     }
 
     static boolean shouldKeepExternalPresentationAliveOnStop(boolean onExternalDisplay,
@@ -2168,6 +2194,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 stopConnection();
             }
             finish();
+            cleanupRetainedHeadlessHostIfNeeded("end-session:" + reason);
         });
     }
 
@@ -2175,16 +2202,45 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     protected void onDestroy() {
         super.onDestroy();
 
+        boolean retainHost = shouldRetainHeadlessPresentationHost(
+                inPresentationMode, presentationSessionEnding, connected || connecting);
         LimeLog.info("Game stream host onDestroy finishing=" + isFinishing()
                 + " destroyed=" + isDestroyed()
                 + " presentation=" + inPresentationMode
-                + " sessionEnding=" + presentationSessionEnding);
-        releasePresentationWakeLock("onDestroy");
-        instance = null;
-        timerHandler.removeCallbacksAndMessages(null);
+                + " sessionEnding=" + presentationSessionEnding
+                + " connected=" + connected
+                + " retainHost=" + retainHost);
+        if (retainHost) {
+            retainedHeadlessPresentationHost = true;
+            LimeLog.warning("System destroyed headless stream host while dock session active; "
+                    + "retaining connection, decoder and presentation binding");
+            return;
+        }
+        teardownHostResources("onDestroy");
+    }
+
+    private void cleanupRetainedHeadlessHostIfNeeded(String reason) {
+        if (!retainedHeadlessPresentationHost) {
+            return;
+        }
+        retainedHeadlessPresentationHost = false;
+        LimeLog.info("Cleaning up retained dock stream host reason=" + reason);
+        teardownHostResources(reason);
+    }
+
+    private void teardownHostResources(String reason) {
+        releasePresentationWakeLock(reason);
+        if (instance == this) {
+            instance = null;
+        }
+        if (timerHandler != null) {
+            timerHandler.removeCallbacksAndMessages(null);
+        }
         unregisterExternalDisplayRemovalListener();
 
-        if (prefConfig.enableFullExDisplay) handleDisplayRemoved();
+        if (prefConfig != null && prefConfig.enableFullExDisplay) {
+            handleDisplayRemoved();
+        }
 
         if (boundToPresentationService && presentationServiceConnection != null) {
             try {
@@ -2195,24 +2251,38 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             presentationServiceConnection = null;
             streamPresentationService = null;
         }
-        // Do not stop StreamPresentationService unconditionally here. Explicit
-        // session-ending paths stop it themselves; if the OS destroys the headless
-        // host Activity during an app switch or secure prompt, the foreground
-        // service must keep the stream/presentation alive and recoverable.
+        // Explicit session-ending paths stop StreamPresentationService. If the OS
+        // destroys the headless host during an app switch, the retained-host path
+        // keeps the foreground service, Presentation and connection alive.
 
         if (controllerHandler != null) {
             controllerHandler.destroy();
+            controllerHandler = null;
         }
         if (keyboardTranslator != null) {
-            InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
-            inputManager.unregisterInputDeviceListener(keyboardTranslator);
+            try {
+                InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+                if (inputManager != null) {
+                    inputManager.unregisterInputDeviceListener(keyboardTranslator);
+                }
+            } catch (RuntimeException ignored) {
+            }
+            keyboardTranslator = null;
         }
 
         if (lowLatencyWifiLock != null) {
-            lowLatencyWifiLock.release();
+            try {
+                lowLatencyWifiLock.release();
+            } catch (RuntimeException ignored) {
+            }
+            lowLatencyWifiLock = null;
         }
         if (highPerfWifiLock != null) {
-            highPerfWifiLock.release();
+            try {
+                highPerfWifiLock.release();
+            } catch (RuntimeException ignored) {
+            }
+            highPerfWifiLock = null;
         }
 
         // Save zoom/pan before other cleanup
@@ -2226,13 +2296,20 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
 
         if (connectedToUsbDriverService) {
-            // Unbind from the discovery service
-            unbindService(usbDriverServiceConnection);
+            try {
+                unbindService(usbDriverServiceConnection);
+            } catch (IllegalArgumentException ignored) {
+            }
+            connectedToUsbDriverService = false;
         }
 
         // Destroy the capture provider
         if (inputCaptureProvider != null) {
-            inputCaptureProvider.destroy();
+            try {
+                inputCaptureProvider.destroy();
+            } catch (RuntimeException ignored) {
+            }
+            inputCaptureProvider = null;
         }
         if (streamContainer != null) {
             streamContainer.onDestroy();
@@ -2600,15 +2677,19 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 switch (specialKeyCode) {
                     // Toggle input grab
                     case KeyEvent.KEYCODE_Z:
-                        Handler h = getWindow().getDecorView().getHandler();
-                        if (h != null) {
-                            h.postDelayed(toggleGrab, 250);
+                        if (timerHandler != null) {
+                            timerHandler.postDelayed(toggleGrab, 250);
                         }
                         break;
 
                     // Quit
                     case KeyEvent.KEYCODE_Q:
-                        finish();
+                        if (inPresentationMode) {
+                            endExternalPresentationSession(
+                                    ExternalDisplayControlActivity.PresentationEndReason.USER_CLOSE);
+                        } else {
+                            finish();
+                        }
                         break;
 
                     // Toggle cursor visibility
@@ -2632,9 +2713,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
                     // Send remote Alt+Tab (Android intercepts plain Alt+Tab)
                     case KeyEvent.KEYCODE_T: {
-                        Handler handler = getWindow().getDecorView().getHandler();
-                        if (handler != null) {
-                            handler.postDelayed(sendRemoteAltTab, 250);
+                        if (timerHandler != null) {
+                            timerHandler.postDelayed(sendRemoteAltTab, 250);
                         }
                         break;
                     }
@@ -4331,11 +4411,24 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private void finishSecondScreen() {
         // Otherwise screen stays connected but not working with no way of quitting it
         if (prefConfig.enableFullExDisplay) {
+            if (inPresentationMode) {
+                presentationSessionEnding = true;
+                ExternalDisplayControlActivity.finishForPresentationEnd(
+                        ExternalDisplayControlActivity.PresentationEndReason.CONNECTION_ERROR);
+                try {
+                    stopService(new Intent(this, StreamPresentationService.class));
+                } catch (RuntimeException ignored) {
+                }
+                if (conn != null) {
+                    stopConnection();
+                }
+            }
             Handler h = new Handler();
             h.postDelayed(new Runnable() {
                 @Override
                 public void run() {
                     finish();
+                    cleanupRetainedHeadlessHostIfNeeded("stage-failed");
                 }
             }, 2000);
         }
@@ -4373,10 +4466,14 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 }
 
                 // Let the display go to sleep now
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (getWindow() != null) {
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
 
                 // Stop processing controller input
-                controllerHandler.stop();
+                if (controllerHandler != null) {
+                    controllerHandler.stop();
+                }
                 timerHandler.removeCallbacksAndMessages(null);
 
                 // Ungrab input
@@ -4434,13 +4531,16 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                                     MoonBridge.stringifyPortFlags(portFlags, "\n");
                         }
 
-                        Dialog.displayDialog(Game.this, getResources().getString(R.string.conn_terminated_title),
-                                message, true);
+                        if (!isDestroyed() && !isFinishing()) {
+                            Dialog.displayDialog(Game.this, getResources().getString(R.string.conn_terminated_title),
+                                    message, true);
+                        }
                     }
                     else {
                         finish();
                     }
                 }
+                cleanupRetainedHeadlessHostIfNeeded("connection-terminated");
             }
         });
     }
@@ -4450,7 +4550,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (prefConfig.disableWarnings) {
+                if (prefConfig.disableWarnings || isDestroyed()) {
                     return;
                 }
 
@@ -4608,6 +4708,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        if (inPresentationMode) {
+            // Video is rendered by the external GamePresentation, not the hidden phone view.
+            return;
+        }
         if (!surfaceCreated) {
             throw new IllegalStateException("Surface changed before creation!");
         }
@@ -4625,6 +4729,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
+        if (inPresentationMode) {
+            return;
+        }
         float desiredFrameRate;
 
         surfaceCreated = true;
@@ -4661,6 +4768,11 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        if (inPresentationMode) {
+            // Never let the hidden phone Activity window teardown stop the dock stream.
+            // The external display surface lifecycle is handled by StreamPresentationService.
+            return;
+        }
         if (!surfaceCreated) {
             throw new IllegalStateException("Surface destroyed before creation!");
         }
@@ -4763,10 +4875,14 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if(prefConfig.enablePerfOverlayLite){
-                    performanceOverlayLite.setText(text);
-                }else{
-                    performanceOverlayBig.setText(text);
+                if (!isDestroyed()) {
+                    if (prefConfig.enablePerfOverlayLite) {
+                        if (performanceOverlayLite != null) {
+                            performanceOverlayLite.setText(text);
+                        }
+                    } else if (performanceOverlayBig != null) {
+                        performanceOverlayBig.setText(text);
+                    }
                 }
                 if (inPresentationMode) {
                     if (streamPresentationService != null) {
@@ -5060,12 +5176,17 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             getClipboard(-1);
         }
         if (inPresentationMode) {
+            presentationSessionEnding = true;
             try {
                 stopService(new Intent(this, StreamPresentationService.class));
             } catch (RuntimeException ignored) {
             }
+            if (conn != null) {
+                stopConnection();
+            }
         }
         finish();
+        cleanupRetainedHeadlessHostIfNeeded("disconnect");
     }
 
     public void quit() {
@@ -5083,12 +5204,17 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             quitOnStop = true;
             dialog.dismiss();
             if (inPresentationMode) {
+                presentationSessionEnding = true;
                 try {
                     stopService(new Intent(this, StreamPresentationService.class));
                 } catch (RuntimeException ignored) {
                 }
+                if (conn != null) {
+                    stopConnection();
+                }
             }
             finish();
+            cleanupRetainedHeadlessHostIfNeeded("quit");
         });
 
         builder.setNegativeButton(getString(R.string.no), (dialog, which) -> dialog.dismiss());

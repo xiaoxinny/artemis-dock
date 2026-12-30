@@ -69,4 +69,16 @@ public class ExternalPresentationLifecycleTest {
         assertFalse(Game.shouldForwardPresentationControllerFocus(false, true));
         assertFalse(Game.shouldForwardPresentationControllerFocus(true, false));
     }
+
+    @Test
+    public void headlessHostIsRetainedWhenSystemDestroysStoppedHostDuringActiveSession() {
+        assertTrue(Game.shouldRetainHeadlessPresentationHost(true, false, true));
+    }
+
+    @Test
+    public void headlessHostIsNotRetainedForExplicitEndOrInactiveConnection() {
+        assertFalse(Game.shouldRetainHeadlessPresentationHost(true, true, true));
+        assertFalse(Game.shouldRetainHeadlessPresentationHost(true, false, false));
+        assertFalse(Game.shouldRetainHeadlessPresentationHost(false, false, true));
+    }
 }

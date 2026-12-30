@@ -206,7 +206,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
      */
     public static boolean returnToActivePresentationController(Activity activity) {
         Game game = Game.instance;
-        if (activity == null || game == null || game.isFinishing() || game.isDestroyed()
+        if (activity == null || game == null || !game.isPresentationHostAvailable()
                 || !game.isInPresentationMode()) {
             return false;
         }
@@ -218,7 +218,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
             }
         } else if (shouldLaunchControllerFromGame(
                 game.isInPresentationMode(),
-                game.isFinishing() || game.isDestroyed(),
+                !game.isPresentationHostAvailable(),
                 false,
                 PresentationState.IDLE)) {
             if (!requestFocusToExternalDisplayControl(game)) {
@@ -245,7 +245,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
      */
     public static boolean reclaimControllerFromGame(Game game) {
         if (game == null || !game.isInPresentationMode()
-                || game.isFinishing() || game.isDestroyed()) {
+                || !game.isPresentationHostAvailable()) {
             return false;
         }
         boolean controllerExists = instance != null
@@ -254,7 +254,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
                 ? instance.presentationState : PresentationState.IDLE;
         if (!shouldLaunchControllerFromGame(
                 game.isInPresentationMode(),
-                game.isFinishing() || game.isDestroyed(),
+                !game.isPresentationHostAvailable(),
                 controllerExists,
                 state)) {
             return false;
@@ -825,7 +825,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
      * Checks if the static Game.instance is alive. If not, finishes this Activity.
      */
     private boolean isGameInstanceAvailable() {
-        return Game.instance != null && !Game.instance.isFinishing() && !Game.instance.isDestroyed();
+        return Game.instance != null && Game.instance.isPresentationHostAvailable();
     }
 
     /**
@@ -1282,7 +1282,7 @@ public class ExternalDisplayControlActivity extends AppCompatActivity implements
 
     private boolean requestControllerTakeover(Game game) {
         if (game == null || !game.isInPresentationMode()
-                || game.isFinishing() || game.isDestroyed()
+                || !game.isPresentationHostAvailable()
                 || !isPresentationStateAlive(presentationState)) {
             return false;
         }
